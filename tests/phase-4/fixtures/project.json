@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "a72ac337-3dcf-4002-8d0e-96ead3e99a01",
+  "title": "Greywater (Phase 4 fixture)",
+  "chapters": [
+    { "key": "ch01", "id": "c7e4db9b-b895-45fe-8256-a84487e29bd9", "title": "The Bell Tower", "pov": "Mara" },
+    { "key": "ch02", "id": "167bef87-8aa6-4249-8cdb-c5a791116263", "title": "The First Crossing", "pov": "Tomas" },
+    { "key": "ch03", "id": "0c2a702a-8891-470d-b85f-d59c00076009", "title": "The Smuggler", "pov": "Mara" },
+    { "key": "ch04", "id": "170337a8-ceda-4dcf-8e89-d24747b0ad07", "title": "The Key", "pov": "Tomas" },
+    { "key": "ch05", "id": "c9566671-6d2e-401f-8cb9-087e0c542cc1", "title": "The Stair Behind the Guardroom", "pov": "Mara" },
+    { "key": "ch06", "id": "b7c71648-2fbf-4155-8338-016480692aa5", "title": "Tonight", "pov": "Tomas" },
+    { "key": "ch07", "id": "33896d58-e9f3-4d4b-b9f0-89fb3ce261d3", "title": "The Lantern and Oar", "pov": "Mara" },
+    { "key": "ch08", "id": "232b6355-cc34-440d-8162-0e79c6cd4b1d", "title": "Three Hundred and Eighty Steps", "pov": "Tomas" },
+    { "key": "ch09", "id": "264ca5bb-27fa-489e-8082-9b396879c22f", "title": "On the Water", "pov": "Mara" },
+    { "key": "ch10", "id": "65949eb4-b37c-43c1-bca4-d240afc0505e", "title": "The Flood Anniversary", "pov": "Tomas" }
+  ]
+}
