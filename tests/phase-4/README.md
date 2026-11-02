@@ -32,6 +32,20 @@ The sanity suite checks:
   stretch, chapter 9 shorter than the window, `Mara's`, lowercase `rose`,
   Mara/Marah, Tom/Tomas, and Élodie in both NFC and NFD.
 
+## `bible-store.test.js` — the Bible store on a throwaway filesystem
+
+Checkpoint 2. It calls `plugin/lib/store.js` directly on a fresh temporary
+directory per test, with no container and no deployed data. It covers:
+- a symlink at `bible.json`;
+- a symlinked project directory, and a symlinked `projects/` (a blocker);
+- seven corrupt stored files — each an explicit error on read and on write,
+  with the file never overwritten;
+- the 1 MiB cap on the final document, including preserved unknown fields.
+
+It proves the code's rejection behaviour. It does not replace testing the
+container mount's documented attribute caching, which stays a manual,
+destructive procedure. Must pass: **exit 0**.
+
 ## Auditing the expected failures
 
 ```bash
@@ -112,7 +126,7 @@ These need storage, the browser or SillyTavern itself:
 
 | Check | Checkpoint |
 |---|---|
-| `bible.json` routes: compare-and-swap, server-generated ids, 400s, caps, unknown fields per entry, isolation | 2 — `tests/phase-2/storage.sh`, new section |
+| `bible.json` routes: compare-and-swap, server-generated ids, 400s, caps, unknown fields per entry, isolation | 2 — `tests/phase-2/storage.sh` section 10 |
 | Local keys and snapshot reconciliation, including a delete during a save | 3 — browser harness |
 | The context signature and confirm-time invalidation (author-only flipped while confirming) | 6 — browser harness |
 | The empty-Bible prompt byte-identical to Phase 3, refusals included | 6 — browser harness |

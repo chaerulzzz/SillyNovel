@@ -2,6 +2,9 @@
 #
 # SillyNovel Phase 2 — storage integration tests.
 #
+# Sections 8–9 cover Phase 3's profile and notes routes; section 10 covers
+# Phase 4's Story Bible. The filename is a location, not a claim.
+#
 # Implements the read/create/replace scenarios of tests/phase-1.5/SPEC.md
 # against the real storage routes, plus the compare-and-swap and If-Match
 # cases that are new in Phase 2.
@@ -576,6 +579,239 @@ put_cas "$BODY_DIR/r2.out" "$API/projects/$PID3/chapters/$RC2/notes" "$JAR_A" "$
 wait
 RC=$(cat "$BODY_DIR/r1.code")$(cat "$BODY_DIR/r2.code")
 check "two first notes saves racing to create notes/ -> both 200 (codes=$RC)" "$([ "$RC" = "200200" ] && echo 1 || echo 0)"
+
+echo
+echo "== 10. the Story Bible (Phase 4) =="
+
+# ⚠️ macOS ships bash 3.2, which brace-expands {a,b} even inside
+# "$(f "{a,b}")" — quoting does not stop it there. This section passes Python
+# literals full of braces and commas, so brace expansion is off for it and
+# back on at the end. Found when the first run sent empty bodies.
+set +B
+
+# Every check in this section asserts the INTENDED status, never "not 200", so
+# a 500 can never pass as successful validation. A status other than the one
+# expected is a finding to report, not a reason to loosen the check.
+
+# Builds a {"bible": {...}} body from a Python literal, so entries stay readable.
+bible_body() { python3 -c "import json,sys; print(json.dumps({'bible': eval(sys.argv[1])}))" "$1"; }
+bget() { python3 -c "import json,sys; d=json.load(open('$R')); print(eval(sys.argv[1]))" "$1"; }
+ENT="dict(type='character', name='X', aliases=[], description='', pinned=False, relationships=[], aiVisible=True, revealAfter=None, knowledgeNote='')"
+BURL="$API/projects/$PID/bible"
+BURL2="$API/projects/$PID2/bible"
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+PROFILE_TAG_B=$(etag_of "$JAR_A" "$PURL")
+CHAPTER_TAG_B=$(etag_of "$JAR_A" "$API/projects/$PID/chapters/$CID")
+
+# --- first run: absent file reads as the canonical default -------------------
+CODE=$(req "$R" GET "$BURL" "$JAR_A" "$CSRF_A")
+check "GET bible on a fresh project -> 200 (code=$CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
+check "fresh bible: schemaVersion 1, no entries, no lorebooks" \
+  "$([ "$(bget "d['bible']=={'schemaVersion':1,'lorebooks':[],'entries':[]}")" = "True" ] && echo 1 || echo 0)"
+B_DEFAULT=$(etag_of "$JAR_A" "$BURL")
+check "two fresh projects share the canonical default etag" \
+  "$([ -n "$B_DEFAULT" ] && [ "$B_DEFAULT" = "$(etag_of "$JAR_A" "$BURL2")" ] && echo 1 || echo 0)"
+
+# --- compare-and-swap, server-generated ids, request order --------------------
+CODE=$(req "$R" PUT "$BURL" "$JAR_A" "$CSRF_A" "$(bible_body "{'lorebooks':[],'entries':[]}")")
+check "PUT bible without If-Match -> 428 (code=$CODE)" "$([ "$CODE" = "428" ] && echo 1 || echo 0)"
+
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B_DEFAULT" \
+  "$(bible_body "{'lorebooks':[],'entries':[{**$ENT,'name':'Mara','aliases':['the Captain','the Captain']},{**$ENT,'name':'Tomas'}]}")")
+check "first PUT with two new entries -> 200 (code=$CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
+B1=$(jget etag < "$R")
+MARA=$(bget "d['bible']['entries'][0]['id']"); TOMAS=$(bget "d['bible']['entries'][1]['id']")
+check "server assigned UUIDv4 ids" "$(echo "$MARA" | grep -qE "$UUID_RE" && echo "$TOMAS" | grep -qE "$UUID_RE" && echo 1 || echo 0)"
+check "response lists entries in request order" "$([ "$(bget "[e['name'] for e in d['bible']['entries']]")" = "['Mara', 'Tomas']" ] && echo 1 || echo 0)"
+check "aliases de-duplicated within an entry" "$([ "$(bget "d['bible']['entries'][0]['aliases']")" = "['the Captain']" ] && echo 1 || echo 0)"
+check "saved etag differs from the default" "$([ -n "$B1" ] && [ "\"$B1\"" != "$B_DEFAULT" ] && echo 1 || echo 0)"
+
+python3 -c "
+import json
+e = dict(type='character', name='Élodie', aliases=['Renée'], description='  café 🌒 日本語\n\ttabs  ', pinned=False, relationships=[], aiVisible=True, revealAfter=None, knowledgeNote='')
+json.dump({'bible': {'lorebooks': [], 'entries': [e]}}, open('$BODY_DIR/bfixture.json', 'w'))
+"
+B_SNAP=$(etag_of "$JAR_A" "$BURL")
+CODE=$(put_profile_file "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B_SNAP" "$BODY_DIR/bfixture.json")
+UNI=$(python3 -c "
+import json
+sent = json.load(open('$BODY_DIR/bfixture.json'))['bible']['entries'][0]
+got = json.load(open('$R'))['bible']['entries'][0]
+print(1 if all(repr(sent[k]) == repr(got[k]) for k in ('name', 'aliases', 'description')) else 0)")
+check "NFD name, NFC alias, unicode/whitespace description round-trip byte-identical (code=$CODE)" "$UNI"
+
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B_DEFAULT" "$(bible_body "{'lorebooks':[],'entries':[]}")")
+check "stale etag -> 412 (code=$CODE)" "$([ "$CODE" = "412" ] && echo 1 || echo 0)"
+
+# Re-establish two saved entries for the id and relationship cases.
+B_NOW=$(etag_of "$JAR_A" "$BURL")
+put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B_NOW" \
+  "$(bible_body "{'lorebooks':[],'entries':[{**$ENT,'name':'Mara'},{**$ENT,'name':'Tomas'}]}")" > /dev/null
+MARA=$(bget "d['bible']['entries'][0]['id']"); TOMAS=$(bget "d['bible']['entries'][1]['id']")
+B2=$(etag_of "$JAR_A" "$BURL")
+
+# two writers, one etag: exactly one may win
+put_profile "$BODY_DIR/ba.out" "$BURL" "$JAR_A" "$CSRF_A" "$B2" "$(bible_body "{'lorebooks':['writer A'],'entries':[{**$ENT,'id':'$MARA','name':'Mara'},{**$ENT,'id':'$TOMAS','name':'Tomas'}]}")" > "$BODY_DIR/ba.code" &
+put_profile "$BODY_DIR/bb.out" "$BURL" "$JAR_A" "$CSRF_A" "$B2" "$(bible_body "{'lorebooks':['writer B'],'entries':[{**$ENT,'id':'$MARA','name':'Mara'},{**$ENT,'id':'$TOMAS','name':'Tomas'}]}")" > "$BODY_DIR/bb.code" &
+wait
+CA=$(cat "$BODY_DIR/ba.code"); CB=$(cat "$BODY_DIR/bb.code")
+check "parallel same-etag bible PUTs: exactly one 200 (codes=$CA,$CB)" "$([ "$CA$CB" = "200412" ] || [ "$CA$CB" = "412200" ] && echo 1 || echo 0)"
+B3=$(etag_of "$JAR_A" "$BURL")
+req "$R" GET "$BURL" "$JAR_A" "$CSRF_A" > /dev/null
+SAME_DOC=$(python3 -c "import json;print(json.dumps({'bible':json.load(open('$R'))['bible']}))")
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B3" "$SAME_DOC")
+check "identical PUT returns the same etag (code=$CODE)" "$([ "$CODE" = "200" ] && [ "\"$(jget etag < "$R")\"" = "$B3" ] && echo 1 || echo 0)"
+
+for pair in 'wildcard:*' 'weak:W/"'"${B3//\"/}"'"' 'multi:'"$B3"', '"$B3" 'unquoted:'"${B3//\"/}" 'malformed:"nothex"'; do
+  label="${pair%%:*}"; value="${pair#*:}"
+  CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "$value" "$(bible_body "{'lorebooks':['BAD'],'entries':[]}")")
+  check "If-Match $label on bible -> 400 (code=$CODE)" "$([ "$CODE" = "400" ] && echo 1 || echo 0)"
+done
+check "no rejected If-Match write landed" "$([ "$(etag_of "$JAR_A" "$BURL")" = "$B3" ] && echo 1 || echo 0)"
+
+# --- the id contract -----------------------------------------------------------
+KEEP="{**$ENT,'id':'$MARA','name':'Mara'},{**$ENT,'id':'$TOMAS','name':'Tomas'}"
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B3" "$(bible_body "{'lorebooks':[],'entries':[$KEEP,{**$ENT,'id':'123e4567-e89b-42d3-a456-426614174000','name':'Minted'}]}")")
+check "client-minted (unknown) entry id -> 400 (code=$CODE)" "$([ "$CODE" = "400" ] && grep -q 'unknown entry id' "$R" && echo 1 || echo 0)"
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B3" "$(bible_body "{'lorebooks':[],'entries':[$KEEP,{**$ENT,'id':'$MARA','name':'Twice'}]}")")
+check "duplicate entry id in one PUT -> 400 (code=$CODE)" "$([ "$CODE" = "400" ] && grep -q 'duplicate entry id' "$R" && echo 1 || echo 0)"
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B3" "$(bible_body "{'lorebooks':[],'entries':[{**$ENT,'id':'not-a-uuid'}]}")")
+check "non-UUID entry id -> 400 (code=$CODE)" "$([ "$CODE" = "400" ] && echo 1 || echo 0)"
+check "rejected id writes changed nothing" "$([ "$(etag_of "$JAR_A" "$BURL")" = "$B3" ] && echo 1 || echo 0)"
+
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B3" "$(bible_body "{'lorebooks':[],'entries':[{**$ENT,'id':'$TOMAS','name':'Tomas'},{**$ENT,'name':'Rose'},{**$ENT,'id':'$MARA','name':'Mara'}]}")")
+check "reordered PUT with a new entry in the middle -> 200 (code=$CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
+check "response keeps request order, existing ids unchanged" \
+  "$([ "$(bget "[(e['name'], e['id']) for e in d['bible']['entries'] if e['name']!='Rose']")" = "[('Tomas', '$TOMAS'), ('Mara', '$MARA')]" ] && echo 1 || echo 0)"
+ROSE=$(bget "d['bible']['entries'][1]['id']")
+check "the new middle entry got a fresh UUIDv4" "$(echo "$ROSE" | grep -qE "$UUID_RE" && [ "$ROSE" != "$MARA" ] && [ "$ROSE" != "$TOMAS" ] && echo 1 || echo 0)"
+B4=$(jget etag < "$R")
+
+# --- relationships -------------------------------------------------------------
+REL3="{**$ENT,'id':'$TOMAS','name':'Tomas'},{**$ENT,'id':'$ROSE','name':'Rose'}"
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B4\"" "$(bible_body "{'lorebooks':[],'entries':[$REL3,{**$ENT,'id':'$MARA','name':'Mara','relationships':[{'targetId':'$MARA','label':'self'}]}]}")")
+check "self relationship -> 400 (code=$CODE)" "$([ "$CODE" = "400" ] && grep -q 'self relationship' "$R" && echo 1 || echo 0)"
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B4\"" "$(bible_body "{'lorebooks':[],'entries':[$REL3,{**$ENT,'id':'$MARA','name':'Mara','relationships':[{'targetId':'963baa56-34e0-4f86-9c3a-b75230b7f372','label':'owes'}]}]}")")
+check "relationship to a missing entry -> 400 (code=$CODE)" "$([ "$CODE" = "400" ] && grep -q 'invalid relationship target' "$R" && echo 1 || echo 0)"
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B4\"" "$(bible_body "{'lorebooks':[],'entries':[{**$ENT,'id':'$MARA','name':'Mara','relationships':[{'targetId':'$ROSE','label':'knows'}]}]}")")
+check "relationship to an entry deleted in the same PUT -> 400 (code=$CODE)" "$([ "$CODE" = "400" ] && echo 1 || echo 0)"
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B4\"" "$(bible_body "{'lorebooks':[],'entries':[$REL3,{**$ENT,'id':'$MARA','name':'Mara','relationships':[{'targetId':'$TOMAS','label':'trusts'}]}]}")")
+check "relationship to a saved entry -> 200 (code=$CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
+B5=$(jget etag < "$R")
+
+# --- deletion and unknown fields -----------------------------------------------
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B5\"" "$(bible_body "{'lorebooks':[],'futureTop':{'a':1},'entries':[{**$ENT,'id':'$TOMAS','name':'Tomas','futureField':'x'},{**$ENT,'id':'$ROSE','name':'Rose','futureField':'gone'},{**$ENT,'id':'$MARA','name':'Mara','relationships':[{'targetId':'$TOMAS','label':'trusts'}]}]}")")
+B6=$(jget etag < "$R")
+check "unknown top-level and per-entry fields written (code=$CODE)" "$([ "$CODE" = "200" ] && [ "$(bget "d['bible']['futureTop']['a'], d['bible']['entries'][0]['futureField']")" = "(1, 'x')" ] && echo 1 || echo 0)"
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B6\"" "$(bible_body "{'lorebooks':[],'entries':[{**$ENT,'id':'$TOMAS','name':'Tomas'},{**$ENT,'id':'$MARA','name':'Mara','relationships':[{'targetId':'$TOMAS','label':'trusts'}]}]}")")
+B7=$(jget etag < "$R")
+req "$R" GET "$BURL" "$JAR_A" "$CSRF_A" > /dev/null
+check "per-entry unknown field SURVIVES a PUT that omits it" "$([ "$(bget "d['bible']['entries'][0].get('futureField')")" = "x" ] && echo 1 || echo 0)"
+check "top-level unknown field SURVIVES a PUT that omits it" "$([ "$(bget "d['bible'].get('futureTop',{}).get('a')")" = "1" ] && echo 1 || echo 0)"
+check "an entry omitted from the PUT is deleted" "$([ "$(bget "[e['name'] for e in d['bible']['entries']]")" = "['Tomas', 'Mara']" ] && echo 1 || echo 0)"
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B7\"" "$(bible_body "{'lorebooks':[],'entries':[{**$ENT,'id':'$TOMAS','name':'Tomas','futureField':'changed'},{**$ENT,'id':'$MARA','name':'Mara'}]}")")
+B8=$(jget etag < "$R")
+check "an unknown field in the body wins over the stored one (code=$CODE)" "$([ "$(bget "d['bible']['entries'][0]['futureField']")" = "changed" ] && echo 1 || echo 0)"
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B8\"" "$(bible_body "{'lorebooks':[],'entries':[{**$ENT,'id':'$TOMAS','name':'Tomas'},{**$ENT,'id':'$MARA','name':'Mara','aliases':['the Captain']},{**$ENT,'name':'Voss','aliases':['the Captain']}]}")")
+check "an alias shared across two entries is allowed (code=$CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
+B9=$(jget etag < "$R")
+CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B9\"" "$(bible_body "{'lorebooks':[],'entries':[{**$ENT,'id':'$TOMAS','name':'Tomas','revealAfter':'843cac4a-4506-4dbc-9832-b99fb5c6f32d'},{**$ENT,'id':'$MARA','name':'Mara'}]}")")
+check "revealAfter naming no chapter is accepted (format only; retrieval fails closed) (code=$CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
+B10=$(jget etag < "$R")
+
+# --- body contract: every known field required ---------------------------------
+for bad in "'x'" "[]" "{'entries':[]}" "{'lorebooks':[]}" "{'lorebooks':[],'entries':[],'schemaVersion':2}" \
+           "{'lorebooks':[''],'entries':[]}" "{'lorebooks':[1],'entries':[]}" \
+           "{'lorebooks':[],'entries':[{**$ENT,'type':'deity'}]}" \
+           "{'lorebooks':[],'entries':[{k:v for k,v in $ENT.items() if k!='aiVisible'}]}" \
+           "{'lorebooks':[],'entries':[{k:v for k,v in $ENT.items() if k!='revealAfter'}]}" \
+           "{'lorebooks':[],'entries':[{**$ENT,'aiVisible':'false'}]}" \
+           "{'lorebooks':[],'entries':[{**$ENT,'revealAfter':'chapter 8'}]}" \
+           "{'lorebooks':[],'entries':[{**$ENT,'pinned':1}]}" \
+           "{'lorebooks':[],'entries':[{**$ENT,'aliases':'Mara'}]}" \
+           "{'lorebooks':[],'entries':[{**$ENT,'aliases':['  ']}]}" \
+           "{'lorebooks':[],'entries':[{**$ENT,'relationships':[{'targetId':'nope','label':'x'}]}]}" \
+           "{'lorebooks':[],'entries':[{**$ENT,'name':5}]}" \
+           "{'lorebooks':[],'entries':[{**$ENT,'name':'   '}]}"; do
+  CODE=$(put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B10\"" "$(bible_body "$bad")")
+  check "invalid bible body -> 400 (code=$CODE): ${bad:0:60}" "$([ "$CODE" = "400" ] && echo 1 || echo 0)"
+done
+
+# --- byte and count caps (UTF-8 bytes, not characters) -------------------------
+python3 -c "
+import json
+E = dict(type='character', name='X', aliases=[], description='', pinned=False, relationships=[], aiVisible=True, revealAfter=None, knowledgeNote='')
+def body(**kw): return {'bible': {'lorebooks': [], 'entries': [], **kw}}
+json.dump(body(entries=[{**E, 'description': 'a' * 4096}]), open('$BODY_DIR/b_desc_ok.json', 'w'))
+json.dump(body(entries=[{**E, 'description': 'a' * 4097}]), open('$BODY_DIR/b_desc_over.json', 'w'))
+json.dump(body(entries=[{**E, 'description': '日' * 1400}]), open('$BODY_DIR/b_desc_multi.json', 'w'))
+json.dump(body(entries=[{**E, 'aliases': ['a%d' % i for i in range(21)]}]), open('$BODY_DIR/b_aliases.json', 'w'))
+json.dump(body(entries=[{**E, 'aliases': ['a' * 101]}]), open('$BODY_DIR/b_alias_long.json', 'w'))
+json.dump(body(entries=[{**E, 'name': 'n' * 201}]), open('$BODY_DIR/b_name.json', 'w'))
+json.dump(body(entries=[{**E, 'knowledgeNote': 'k' * 4097}]), open('$BODY_DIR/b_note.json', 'w'))
+json.dump(body(entries=[E] * 501), open('$BODY_DIR/b_entries.json', 'w'))
+json.dump(body(lorebooks=['book%d' % i for i in range(51)]), open('$BODY_DIR/b_books.json', 'w'))
+json.dump(body(futureTop='z' * (1024 * 1024)), open('$BODY_DIR/b_total.json', 'w'))
+"
+for pair in 'b_desc_over:description one byte over 4 KiB' 'b_desc_multi:multi-byte description over the BYTE cap (1,400 chars)' \
+            'b_aliases:21 aliases' 'b_alias_long:alias over 100 bytes' 'b_name:name over 200 bytes' \
+            'b_note:knowledge note over 4 KiB' 'b_entries:501 entries' 'b_books:51 lorebooks' 'b_total:document over 1 MiB'; do
+  file="${pair%%:*}"; label="${pair#*:}"
+  CODE=$(put_profile_file "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B10\"" "$BODY_DIR/$file.json")
+  check "$label -> 413 (code=$CODE)" "$([ "$CODE" = "413" ] && echo 1 || echo 0)"
+done
+check "rejected oversize writes changed nothing" "$([ "$(etag_of "$JAR_A" "$BURL")" = "\"$B10\"" ] && echo 1 || echo 0)"
+CODE=$(put_profile_file "$R" "$BURL" "$JAR_A" "$CSRF_A" "\"$B10\"" "$BODY_DIR/b_desc_ok.json")
+check "description exactly 4 KiB -> 200 (code=$CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
+
+# --- hostile identifiers on the new path ---------------------------------------
+for hostile in '..%2F..%2Fetc%2Fpasswd' '%2Fetc%2Fpasswd' '%00' 'aaaaaaaa-bbbb-1ccc-8ddd-eeeeeeeeeeee' "$PID-evil" "$(printf 'a%.0s' $(seq 1 4096))"; do
+  CODE=$(req "$R" GET "$API/projects/$hostile/bible" "$JAR_A" "$CSRF_A")
+  LEAK=$(grep -qiE '/home/node|/data/|\.sillynovel' "$R" && echo 1 || echo 0)
+  check "hostile project id on bible -> 400 (code=$CODE)" "$([ "$CODE" = "400" ] && echo 1 || echo 0)"
+  check "hostile bible response discloses no path" "$([ "$LEAK" = "0" ] && echo 1 || echo 0)"
+done
+CODE=$(req "$R" GET "$API/projects/$GHOST/bible" "$JAR_A" "$CSRF_A")
+check "well-formed nonexistent project: GET bible -> 404 (code=$CODE)" "$([ "$CODE" = "404" ] && echo 1 || echo 0)"
+CODE=$(put_profile "$R" "$API/projects/$GHOST/bible" "$JAR_A" "$CSRF_A" "$B_DEFAULT" "$(bible_body "{'lorebooks':[],'entries':[]}")")
+check "well-formed nonexistent project: PUT bible -> 404 (code=$CODE)" "$([ "$CODE" = "404" ] && echo 1 || echo 0)"
+
+# --- CSRF bites on the bible write --------------------------------------------
+B_C=$(etag_of "$JAR_A" "$BURL")
+CODE=$(req "$R" PUT "$BURL" "$JAR_A" "" "$(bible_body "{'lorebooks':['NO CSRF'],'entries':[]}")" "If-Match: $B_C")
+check "valid bible PUT with the current etag but NO CSRF token -> 403 (code=$CODE)" "$([ "$CODE" = "403" ] && echo 1 || echo 0)"
+check "the CSRF-less PUT changed nothing" "$([ "$(etag_of "$JAR_A" "$BURL")" = "$B_C" ] && echo 1 || echo 0)"
+
+# --- the 1 MiB cap applies to the FINAL document, preserved fields included --
+python3 -c "
+import json
+json.dump({'bible': {'lorebooks': [], 'entries': [], 'futureBig': 'z' * (900 * 1024)}}, open('$BODY_DIR/b_big.json', 'w'))
+json.dump({'bible': {'lorebooks': [], 'entries': [], 'futureMore': 'y' * (200 * 1024)}}, open('$BODY_DIR/b_more.json', 'w'))
+"
+CODE=$(put_profile_file "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B_C" "$BODY_DIR/b_big.json")
+check "a 900 KiB unknown field fits under the cap -> 200 (code=$CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
+B_BIG=$(etag_of "$JAR_A" "$BURL")
+CODE=$(put_profile_file "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B_BIG" "$BODY_DIR/b_more.json")
+check "a 200 KiB save that the PRESERVED field pushes over 1 MiB -> 413 bible too large (code=$CODE)" \
+  "$([ "$CODE" = "413" ] && grep -q 'bible too large' "$R" && echo 1 || echo 0)"
+check "the over-cap save changed nothing" "$([ "$(etag_of "$JAR_A" "$BURL")" = "$B_BIG" ] && echo 1 || echo 0)"
+put_profile "$R" "$BURL" "$JAR_A" "$CSRF_A" "$B_BIG" "$(bible_body "{'lorebooks':[],'entries':[],'futureBig':None}")" > /dev/null
+
+# --- cross-user isolation ------------------------------------------------------
+B_A=$(etag_of "$JAR_A" "$BURL")
+CODE=$(req "$R" GET "$BURL" "$JAR_B" "$CSRF_B")
+check "user B cannot read A's bible (code=$CODE)" "$([ "$CODE" = "404" ] && echo 1 || echo 0)"
+CODE=$(put_profile "$R" "$BURL" "$JAR_B" "$CSRF_B" "$B_A" "$(bible_body "{'lorebooks':['B WAS HERE'],'entries':[]}")")
+check "user B cannot write A's bible (code=$CODE)" "$([ "$CODE" = "404" ] && echo 1 || echo 0)"
+check "A's bible unchanged after B's attempts" "$([ "$(etag_of "$JAR_A" "$BURL")" = "$B_A" ] && echo 1 || echo 0)"
+
+# --- the bible touches nothing else, and reads never write ---------------------
+check "profile untouched by bible writes" "$([ -n "$PROFILE_TAG_B" ] && [ "$(etag_of "$JAR_A" "$PURL")" = "$PROFILE_TAG_B" ] && echo 1 || echo 0)"
+check "chapter content untouched by bible writes" "$([ -n "$CHAPTER_TAG_B" ] && [ "$(etag_of "$JAR_A" "$API/projects/$PID/chapters/$CID")" = "$CHAPTER_TAG_B" ] && echo 1 || echo 0)"
+T_ONE=$(etag_of "$JAR_A" "$BURL2"); sleep 1; T_TWO=$(etag_of "$JAR_A" "$BURL2")
+check "repeated GET on a Bible-less project stays the default etag" "$([ "$T_ONE" = "$B_DEFAULT" ] && [ "$T_TWO" = "$B_DEFAULT" ] && echo 1 || echo 0)"
+
+set -B
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"
