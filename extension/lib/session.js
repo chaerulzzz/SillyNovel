@@ -33,7 +33,7 @@ const SETTINGS_KEY = 'sillynovel';
  * recovery copy: the draft store is keyed by chapter alone, so a notes write
  * there would overwrite the chapter's record.
  *
- * @type {{project: {id: string, title: string, chapters: Array<{id: string, title: string}>}, chapter: {id: string, title: string}, content: string, etag: string, profile: {data: object, etag: string}, notes: {content: string, etag: string}}|null}
+ * @type {{project: {id: string, title: string, chapters: Array<{id: string, title: string}>}, chapter: {id: string, title: string}, content: string, etag: string, profile: {data: object, etag: string}, bible: {data: object|null, etag: string|null, readError?: string}, notes: {content: string, etag: string}}|null}
  */
 let current = null;
 
@@ -152,6 +152,39 @@ let profileSaveInFlight = null;
  * @type {{projectId: string, reason: 'conflict'}|null}
  */
 let profileHalt = null;
+
+/**
+ * The in-flight Story Bible save, or null. One document per project, so
+ * single-flight like the profile.
+ *
+ * @type {Promise<object|null>|null}
+ */
+let bibleSaveInFlight = null;
+
+/**
+ * Why the Bible has stopped saving, or null. Project-scoped and independent of
+ * every other document: a Bible conflict must not stop the chapter saving.
+ *
+ * - `conflict` (412): stays through edits. Only a Reload clears it.
+ * - `rejected` (400/413): the next edit clears it, since only an edit can fix it.
+ * - `corrupt` (the stored file went bad after opening): stays through edits. Only
+ *   a Reload that returns a usable document and etag clears it.
+ *
+ * @type {{projectId: string, reason: 'conflict'|'rejected'|'corrupt'}|null}
+ */
+let bibleHalt = null;
+
+/**
+ * The save sequence still running after a panel close, or null. A reopen waits
+ * for it before reading, or it would capture a revision the sequence is about to
+ * invalidate.
+ *
+ * @type {Promise<void>|null}
+ */
+let bibleCloseDrain = null;
+
+/** Why the last close could not save everything, to report on the next open. */
+let bibleCloseFailure = null;
 
 /**
  * In-flight notes saves, keyed by chapter id — per chapter like saveInFlight,
@@ -281,6 +314,8 @@ async function resolve() {
     // whose message already says to restart.
     await settlePendingProfileSave();
     const loadedProfile = await api.getProfile(project.id);
+    await settlePendingBibleSave();
+    const bible = await readBibleForOpen(project.id);
 
     current = {
         project,
@@ -288,6 +323,7 @@ async function resolve() {
         content: loaded.content,
         etag: loaded.etag,
         profile: { data: loadedProfile.profile, etag: loadedProfile.etag },
+        bible,
         notes: { content: loadedNotes.content, etag: loadedNotes.etag },
     };
 
@@ -774,6 +810,7 @@ export function resetWorkspace() {
     halted = null;
     pendingOffer = null;
     profileHalt = null;
+    bibleHalt = null;
     notesHalt = null;
 }
 
@@ -1006,4 +1043,190 @@ export function saveNotes(text) {
     notesSaveInFlight.set(chapterId, promise);
 
     return promise;
+}
+
+/* --- the Story Bible (Phase 4 checkpoint 3) -------------------------------- */
+
+/**
+ * Read the Bible for an opening workspace.
+ *
+ * ⚠️ Unlike the profile, a failed read does NOT abort the open. A corrupt
+ * bible.json must not lock an author out of their manuscript. The region reports
+ * it, saving is refused, and nothing treats it as an empty Bible: `data` stays
+ * null, so there is no form to save over the file.
+ *
+ * @param {string} projectId
+ * @returns {Promise<{data: object|null, etag: string|null, readError?: string}>}
+ */
+async function readBibleForOpen(projectId) {
+    try {
+        const loaded = await api.getBible(projectId);
+        return { data: loaded.bible, etag: loaded.etag };
+    } catch (error) {
+        return { data: null, etag: null, readError: error?.message ?? 'unknown error' };
+    }
+}
+
+/** @returns {{data: object|null, etag: string|null, readError?: string}|null} */
+export function getBible() {
+    return current?.bible ?? null;
+}
+
+/**
+ * Why the Bible has stopped saving for the open project, or null.
+ * @returns {'conflict'|'rejected'|'corrupt'|'unreadable'|null}
+ */
+export function getBibleHalt() {
+    if (!current) {
+        return null;
+    }
+    if (current.bible?.data === null) {
+        return 'unreadable';
+    }
+    return bibleHalt && bibleHalt.projectId === current.project.id ? bibleHalt.reason : null;
+}
+
+/** An edit is the only thing that can fix a refused save, so it clears that halt. */
+export function clearBibleRejection() {
+    if (bibleHalt?.reason === 'rejected') {
+        bibleHalt = null;
+    }
+}
+
+async function settlePendingBibleSave() {
+    for (const running of [bibleSaveInFlight, bibleCloseDrain]) {
+        try {
+            await running;
+        } catch {
+            // Deliberately ignored — the read that follows establishes the revision.
+        }
+    }
+}
+
+async function performBibleSave(projectId, generation, bible, etag) {
+    let result;
+
+    try {
+        result = await api.putBible(projectId, bible, etag);
+    } catch (error) {
+        if (isCurrentProject(generation, projectId)) {
+            if (error?.kind === api.ApiErrorKind.CONFLICT) {
+                bibleHalt = { projectId, reason: 'conflict' };
+            } else if (error?.code === 'corrupt bible' || error?.code === 'unsupported bible schema') {
+                bibleHalt = { projectId, reason: 'corrupt' };
+            } else if (error?.status === 400 || error?.status === 413) {
+                // Retrying the same bytes cannot help, and the saver would retry
+                // every debounce.
+                bibleHalt = { projectId, reason: 'rejected' };
+            }
+        }
+        throw error;
+    }
+
+    // ⚠️ The answer is returned even if the panel closed while this ran. A close
+    // must still learn the ids and the new revision, or its follow-up save would
+    // re-create new entries as duplicates and answer its own write with a 412.
+    if (isCurrentProject(generation, projectId)) {
+        current.bible = { data: result.bible, etag: result.etag };
+    }
+
+    return { data: result.bible, etag: result.etag };
+}
+
+/**
+ * Save the Bible, as a compare-and-swap. Single-flight: a second call while one
+ * runs gets the RUNNING promise. bible-view.js takes its snapshot only for the
+ * request it really sends.
+ *
+ * @param {object} bible the document to send
+ * @returns {Promise<{data: object, etag: string}|null>} null when halted or stale
+ */
+export function saveBible(bible) {
+    if (!current || getBibleHalt() !== null) {
+        return Promise.resolve(null);
+    }
+
+    if (bibleSaveInFlight) {
+        return bibleSaveInFlight;
+    }
+
+    const promise = performBibleSave(current.project.id, workspaceGeneration, bible, current.bible.etag)
+        .finally(() => {
+            if (bibleSaveInFlight === promise) {
+                bibleSaveInFlight = null;
+            }
+        });
+
+    bibleSaveInFlight = promise;
+
+    return promise;
+}
+
+/**
+ * Re-read the Bible and clear a conflict, a refusal, or a corrupt or unreadable
+ * state. Only a successful read does: a failure throws and leaves the halt in
+ * force. It REPLACES what is in memory; the region has told the author so.
+ *
+ * @returns {Promise<{data: object, etag: string}|null>}
+ */
+export async function reloadBible() {
+    if (!current) {
+        return null;
+    }
+
+    const projectId = current.project.id;
+    const generation = workspaceGeneration;
+
+    await settlePendingBibleSave();
+    const loaded = await api.getBible(projectId);
+
+    if (!isCurrentProject(generation, projectId)) {
+        return null;
+    }
+
+    current.bible = { data: loaded.bible, etag: loaded.etag };
+    bibleHalt = null;
+
+    return current.bible;
+}
+
+/**
+ * Send one save on behalf of a panel that has already closed. `current` may be
+ * gone by the time this runs, so it neither reads nor writes it: the caller holds
+ * the revision.
+ *
+ * @param {string} projectId
+ * @param {object} bible
+ * @param {string} etag
+ * @returns {Promise<{bible: object, etag: string}>}
+ */
+export function putBibleAfterClose(projectId, bible, etag) {
+    return api.putBible(projectId, bible, etag);
+}
+
+/**
+ * Register a close's save sequence, so a reopen waits for it.
+ *
+ * @param {Promise<void>} sequence
+ */
+export function trackBibleCloseDrain(sequence) {
+    const tracked = sequence.finally(() => {
+        if (bibleCloseDrain === tracked) {
+            bibleCloseDrain = null;
+        }
+    });
+
+    bibleCloseDrain = tracked;
+}
+
+/** @param {string} message why the last close could not save everything */
+export function noteBibleCloseFailure(message) {
+    bibleCloseFailure = message;
+}
+
+/** @returns {string|null} the failure to report on this open, once */
+export function takeBibleCloseFailure() {
+    const message = bibleCloseFailure;
+    bibleCloseFailure = null;
+    return message;
 }

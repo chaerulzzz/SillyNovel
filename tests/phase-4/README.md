@@ -46,6 +46,27 @@ It proves the code's rejection behaviour. It does not replace testing the
 container mount's documented attribute caching, which stays a manual,
 destructive procedure. Must pass: **exit 0**.
 
+## The Story Bible editor — checkpoint 3
+
+- **`bible-model.test.js`** tests the editor's form state in pure Node. It
+  covers the local-until-named rule, a cleared name stopping saves, id
+  reconciliation through the submitted snapshot (delete during save above all),
+  relationships and nicknames. Must pass: **exit 0**.
+- **`bible-editor.console.js`** is a browser-console harness against the real
+  routes, at zero model cost. It holds real saves open to create the
+  delete-during-save and close-during-save races, forces a second writer for the
+  exactly-one-412 case, and stubs a corrupt file. It waits for pending saves and
+  empties the Bible in `finally`, even after a failure.
+
+  **It refuses to run except in a fresh project titled `Bible-Check…` with an
+  empty Bible.** Run it like this:
+  1. Note the last-opened project in `extension_settings.sillynovel`.
+  2. Create a `Bible-Check <date>` project with one chapter, make it the
+     last-opened project, and reload the page.
+  3. Open the panel and paste the harness.
+  4. **Whatever happens**, restore the noted project and reload. The project
+     stays behind until Phase 5 adds a delete route.
+
 ## Auditing the expected failures
 
 ```bash
@@ -127,7 +148,7 @@ These need storage, the browser or SillyTavern itself:
 | Check | Checkpoint |
 |---|---|
 | `bible.json` routes: compare-and-swap, server-generated ids, 400s, caps, unknown fields per entry, isolation | 2 — `tests/phase-2/storage.sh` section 10 |
-| Local keys and snapshot reconciliation, including a delete during a save | 3 — browser harness |
+| Local keys and snapshot reconciliation, including a delete during a save | 3 — `bible-model.test.js`, `bible-editor.console.js` |
 | The context signature and confirm-time invalidation (author-only flipped while confirming) | 6 — browser harness |
 | The empty-Bible prompt byte-identical to Phase 3, refusals included | 6 — browser harness |
 | Tokenizer-call counts against the real tokenizer; the 1.5 s at 200 entries benchmark | 6 |

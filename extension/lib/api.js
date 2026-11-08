@@ -343,3 +343,49 @@ export async function putProfile(projectId, profile, etag) {
 
     return { profile: requireProfile(payload, 'the saved profile'), etag: requireEtag(payload, 'the saved profile') };
 }
+
+/** @param {object} payload @param {string} what */
+function requireBible(payload, what) {
+    const bible = payload?.bible;
+
+    if (!bible || typeof bible !== 'object' || !Array.isArray(bible.entries) || !Array.isArray(bible.lorebooks)) {
+        throw new ApiError(
+            ApiErrorKind.CONTRACT,
+            `SillyNovel storage returned ${what} without a usable Story Bible document.`,
+        );
+    }
+
+    return bible;
+}
+
+/**
+ * The project's Story Bible. An absent file reads as the default with the etag
+ * of its canonical bytes; a corrupt one is an error, never an empty Bible.
+ *
+ * @param {string} projectId
+ * @returns {Promise<{bible: object, etag: string}>}
+ */
+export async function getBible(projectId) {
+    const payload = await request('GET', `/projects/${projectId}/bible`);
+    return { bible: requireBible(payload, 'the Story Bible'), etag: requireEtag(payload, 'the Story Bible') };
+}
+
+/**
+ * Replace the Story Bible, as a compare-and-swap. New entries are sent without
+ * an id; the response carries the assigned ids, entries in request order.
+ *
+ * @param {string} projectId
+ * @param {object} bible
+ * @param {string} etag bare 64-hex digest
+ * @returns {Promise<{bible: object, etag: string}>}
+ */
+export async function putBible(projectId, bible, etag) {
+    const payload = await request(
+        'PUT',
+        `/projects/${projectId}/bible`,
+        { bible },
+        { 'If-Match': quoteEtag(etag) },
+    );
+
+    return { bible: requireBible(payload, 'the saved Story Bible'), etag: requireEtag(payload, 'the saved Story Bible') };
+}

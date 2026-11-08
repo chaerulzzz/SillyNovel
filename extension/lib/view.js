@@ -48,6 +48,7 @@ import {
     runAction as runGenerationAction,
 } from './generate.js';
 import { validate } from './validate.js';
+import { autoSaveBible, flushBibleOnClose, mountBible, refreshBibleChapters } from './bible-view.js';
 
 const EXTENSION_NAME = 'sillynovel-writing';
 
@@ -814,6 +815,7 @@ function renderWorkspaceContent(panel, workspace) {
     }
 
     renderNav(panel, workspace);
+    refreshBibleChapters(panel);
 
     cancelScheduledSave();
     cancelScheduledDraft();
@@ -3152,6 +3154,11 @@ function wireEditor(panel) {
             return;
         }
 
+        if (event.target instanceof Element && event.target.closest('.sillynovel-bible')) {
+            void autoSaveBible(panel);
+            return;
+        }
+
         // Before the offer check: the offer belongs to the chapter, and a
         // shortcut pressed inside the notes must not be diverted to its banner.
         if (event.target instanceof Element && event.target.closest('.sillynovel-notes')) {
@@ -3271,6 +3278,7 @@ document.addEventListener('visibilitychange', () => {
         void autoSave(panel);
         void notesSaver.autoSave(panel);
         flushProfile(panel);
+        void autoSaveBible(panel);
     }
 });
 
@@ -3317,6 +3325,7 @@ export function flushOnClose() {
     // The profile has its own halt and its own dirtiness; a chapter's halt
     // must not stop it from reaching the server.
     flushProfile(panel);
+    flushBibleOnClose(panel);
 
     chapterSaver.flushOnClose(panel);
     // No recordDraft on this path: notes have no recovery copy by design.
@@ -3346,6 +3355,7 @@ export async function renderWorkspace(panel) {
         wireInspector(panel);
         wireProfile(panel);
         renderProfileForm(panel);
+        mountBible(panel, { createSaver, copyToClipboard, debounceMs: SAVE_DEBOUNCE_MS });
         wireEditor(panel);
         wireNotes(panel);
 
