@@ -24,6 +24,8 @@ import { fitContext, loreEntryId, renderEntry } from './retrieval.js';
 
 const EXTENSION_NAME = 'sillynovel-writing';
 
+export const PROMPT_RECIPE_VERSION = '4.1';
+
 /**
  * ARCHITECTURE.md §3's blocks. The LABELS are fixed — separating established
  * state from writing instruction is the whole point of §3 — but the ORDER is
@@ -286,29 +288,17 @@ export function cancelGeneration() {
     return true;
 }
 
-/** @param {string} text */
-async function countTokens(text) {
-    if (!text) {
-        return 0;
-    }
-
-    return await SillyTavern.getContext().getTokenCountAsync(text);
-}
-
 const TOKEN_CACHE_LIMIT = 512;
 const TOKEN_CACHE_TEXT_LIMIT = 16 * 1024;
 const tokenCounts = new Map();
 
 /** Reuse measurements for unchanged text on the same tokenizer. */
-function cachedCounter() {
-    const context = SillyTavern.getContext();
-
+function cachedCounter(context, { api, tokenizerModel }) {
     return (text) => {
         if (!text) return 0;
-        const model = context.getTokenizerModel?.();
-        if (model == null || text.length > TOKEN_CACHE_TEXT_LIMIT) return context.getTokenCountAsync(text);
+        if (tokenizerModel === null || text.length > TOKEN_CACHE_TEXT_LIMIT) return context.getTokenCountAsync(text);
 
-        const key = JSON.stringify([model, text]);
+        const key = JSON.stringify([api, tokenizerModel, text]);
         const cached = tokenCounts.get(key);
         if (cached) {
             tokenCounts.delete(key);
@@ -326,26 +316,29 @@ function cachedCounter() {
     };
 }
 
-/**
- * The context window and the reply reserve, both from the SAME object.
- *
- * st-context.js:226 exposes `chatCompletionSettings`, which IS `oai_settings` —
- * the object createGenerationParameters reads samplers from. `maxContext`
- * (:133) is the TEXT-completion `max_context`; budgeting against it under a
- * chat-completion provider would reserve against a number nothing in the
- * request path reads.
- *
- * ⚠️ Both are snapshots taken when getContext() is called, so it is called
- * fresh here on every click and never cached across one.
- */
-function readBudget() {
-    const context = SillyTavern.getContext();
+function reportedIdentifier(read) {
+    try {
+        const value = read();
+        if (typeof value === 'string') return value.trim() || null;
+        return Number.isFinite(value) ? value : null;
+    } catch {
+        return null;
+    }
+}
 
-    if (context.mainApi === 'openai') {
+/** Read explicit budget numbers and identifiers from the context used for this build. */
+function readBudget(context) {
+    const { mainApi } = context;
+    const api = typeof mainApi === 'string' ? mainApi : null;
+    const selectedModel = api === 'openai' ? reportedIdentifier(() => context.getChatCompletionModel?.()) : null;
+    const model = typeof selectedModel === 'string' ? selectedModel : null;
+    const tokenizerModel = reportedIdentifier(() => context.getTokenizerModel?.());
+    const identifiers = { api, model, tokenizerModel };
+
+    if (api === 'openai') {
         const settings = context.chatCompletionSettings ?? {};
-
         return resolveReserve({
-            api: 'openai',
+            ...identifiers,
             contextTokens: Number(settings.openai_max_context) || 0,
             reserveTokens: Number(settings.openai_max_tokens) || 0,
             reserveSource: 'provider',
@@ -353,7 +346,7 @@ function readBudget() {
     }
 
     return resolveReserve({
-        api: context.mainApi,
+        ...identifiers,
         contextTokens: Number(context.maxContext) || 0,
         reserveTokens: FALLBACK_RESERVE_TOKENS,
         reserveSource: 'fallback',
@@ -402,27 +395,19 @@ function resolveReserve(read) {
     return { ...keep, reserveTokens: reserve, reserveSource: 'raised-by-sillynovel' };
 }
 
-/**
- * The figures a BUDGET refusal carries, as a deliberate ALLOWLIST.
- *
- * ⚠️ AGENTS.md rule 13. Never spread `budget` or `chatCompletionSettings`
- * into this: the settings object IS `oai_settings` and sits beside provider
- * credentials. Four numbers and a source label cannot become a key dump.
- *
- * @param {object} budget a readBudget() result
- * @param {number|null} framingTokens null when nothing had been counted yet
- * @param {number|null} allowanceTokens null when the refusal came first
- */
-function refusalFigures(
-    budget,
-    framingTokens,
-    allowanceTokens,
-    profileTokens = null,
-    selectionTokens = null,
-    action = null,
-) {
+const HIDDEN_STORY_REASONS = new Set(['author-only', 'not-yet-revealed', 'reveal-chapter-missing']);
+
+/** Allowlist refusal metadata without carrying settings, hidden names, or entry text. */
+function refusalFigures(budget, context, action, {
+    framingTokens = null, allowanceTokens = null, profileTokens = null, selectionTokens = null,
+    instructionTokens = null, contractTokens = null, refusal,
+} = {}) {
     return {
         action,
+        api: budget.api,
+        model: budget.model,
+        tokenizerModel: budget.tokenizerModel,
+        recipeVersion: PROMPT_RECIPE_VERSION,
         profileTokens,
         selectionTokens,
         contextTokens: budget.contextTokens,
@@ -432,6 +417,13 @@ function refusalFigures(
         marginTokens: MARGIN_TOKENS,
         framingTokens,
         allowanceTokens,
+        instructionTokens,
+        contractTokens,
+        hidden: context.excluded.filter(({ tier, reason }) => tier !== 'lore' && HIDDEN_STORY_REASONS.has(reason))
+            .map(({ id, reason }) => ({ id, reason })),
+        droppedRelationships: (context.droppedRelationships ?? [])
+            .map(({ from, targetId, reason }) => ({ from, targetId, reason })),
+        ...(refusal ? { refusal } : {}),
     };
 }
 
@@ -483,9 +475,10 @@ function tailFrom(text, targetChars) {
  *
  * @param {string} manuscript
  * @param {number} allowance
+ * @param {(text: string) => Promise<number>} countTokens
  * @returns {Promise<{text: string, tokens: number, trimmed: boolean}|null>}
  */
-async function fitManuscript(manuscript, allowance) {
+async function fitManuscript(manuscript, allowance, countTokens) {
     const full = await countTokens(manuscript);
 
     if (full <= allowance) {
@@ -559,12 +552,14 @@ function resolveSelectionRange(text, selection, range) {
  *   context?: object, selectionRange?: {start: number, end: number}}} [input]
  *   live form values, not saved copies
  * @returns {Promise<{messages: Array<{role: string, content: string}>,
- *   blocks: Array<object>, action: string, inputTokens: number,
- *   framingTokens: number, profileTokens: number, profileText: string,
+ *   blocks: Array<object>, action: string, inputTokens: number, api: string|null,
+ *   model: string|null, tokenizerModel: string|number|null, recipeVersion: string,
+ *   framingTokens: number, proseHeaderTokens: number|null, profileTokens: number, profileText: string,
  *   selectionTokens: number, selectionText: string, selectionWords: number,
  *   reserveTokens: number, authorReserveTokens: number, reserveSource: string,
  *   contextTokens: number, allowanceTokens: number, marginTokens: number,
  *   trimmed: boolean, sentWords: number, totalWords: number, retrieval?: object,
+ *   proseSpan: {sentWords: number, totalWords: number, wholeChapterSelected: boolean, beforeWords: number, afterWords: number},
  *   summary?: {sentWords: number, totalWords: number, trimmed: boolean}}>}
  */
 export async function buildPrompt(action, {
@@ -593,7 +588,8 @@ export async function buildPrompt(action, {
         );
     }
 
-    const budget = readBudget();
+    const host = SillyTavern.getContext();
+    const budget = readBudget(host);
 
     // ⚠️ Checked BEFORE anything is counted. When the reply reserve alone
     // exhausts the context there is no arrangement of blocks that fits, so
@@ -605,7 +601,7 @@ export async function buildPrompt(action, {
             `There is no room to send this chapter: the reply reserve (${budget.reserveTokens} tokens) `
             + `leaves nothing inside the context size (${budget.contextTokens} tokens). `
             + 'Lower the response length or raise the context size in your API settings.',
-            { budget: refusalFigures(budget, null, null, null, config.needsSelection ? null : 0, action) },
+            { budget: refusalFigures(budget, context, action, { selectionTokens: config.needsSelection ? null : 0 }) },
         );
     }
 
@@ -618,11 +614,12 @@ export async function buildPrompt(action, {
     // understates the request by every token of framing — a gap that widens
     // with every block Phases 3-4 add.
     const phase3 = action === 'continue' && context.empty;
-    const count = phase3 ? countTokens : cachedCounter();
+    const count = phase3 ? (value) => value ? host.getTokenCountAsync(value) : 0 : cachedCounter(host, budget);
     const manuscriptHeader = renderBlock('MANUSCRIPT', '');
     const framing = `${instructionBlock}\n\n${contractBlock}`;
-    let framingTokens = phase3 ? await count(`${framing}\n\n${manuscriptHeader}`)
-        : await count(instructionBlock) + await count(contractBlock);
+    const instructionTokens = phase3 ? null : await count(instructionBlock);
+    const contractTokens = phase3 ? null : await count(contractBlock);
+    let framingTokens = phase3 ? await count(`${framing}\n\n${manuscriptHeader}`) : instructionTokens + contractTokens;
     const proseOverhead = phase3 ? 0 : await count(manuscriptHeader);
 
     const profileText = renderProfileText(profile);
@@ -633,6 +630,9 @@ export async function buildPrompt(action, {
 
     let allowance = budget.contextTokens - budget.reserveTokens - framingTokens
         - profileTokens - selectionTokens - MARGIN_TOKENS;
+    const measured = {
+        framingTokens, allowanceTokens: allowance, profileTokens, selectionTokens, instructionTokens, contractTokens,
+    };
 
     if (allowance < 0 || (!config.needsSelection && allowance === 0)) {
         const profileToBlame = profileTokens > 0 && allowance + profileTokens > 0;
@@ -654,7 +654,7 @@ export async function buildPrompt(action, {
                 + (namedCosts.length ? `, ${namedCosts.join(' and ')},` : '')
                 + ` and the instructions leave nothing inside the context size (${budget.contextTokens} tokens). `
                 + `Try to ${remedies.join(', or ')}.`,
-            { budget: refusalFigures(budget, framingTokens, allowance, profileTokens, selectionTokens, action) },
+            { budget: refusalFigures(budget, context, action, measured) },
         );
     }
 
@@ -684,10 +684,12 @@ export async function buildPrompt(action, {
             GenerateErrorKind.BUDGET,
             `Protected Story Bible entries do not fit beside the prose: ${fit.refusal.names.join(', ')}. `
                 + 'Shorten the entries, unpin entries, or increase the context size.',
-            { budget: refusalFigures(budget, framingTokens, allowance, profileTokens, selectionTokens, action) },
+            { budget: refusalFigures(budget, context, action, {
+                ...measured, refusal: { kind: fit.refusal.kind, entries: fit.refusal.entries },
+            }) },
         );
     }
-    const fitted = fit.path === 'phase3' ? await fitManuscript(text, allowance) : {
+    const fitted = fit.path === 'phase3' ? await fitManuscript(text, allowance, count) : {
         text: text.slice(fit.prose.start, fit.prose.end),
         tokens: fit.prose.tokens,
         trimmed: !wholeChapterSelected && (fit.prose.start !== 0 || fit.prose.end !== text.length),
@@ -705,7 +707,7 @@ export async function buildPrompt(action, {
             `This chapter will not fit: even its last ${allowance} tokens of room cannot be filled safely. `
             + 'Lower the response length or raise the context size in your API settings.'
             + quickest,
-            { budget: refusalFigures(budget, framingTokens, allowance, profileTokens, selectionTokens, action) },
+            { budget: refusalFigures(budget, context, action, measured) },
         );
     }
 
@@ -725,13 +727,13 @@ export async function buildPrompt(action, {
         if (label === 'WRITING PROFILE') {
             return profileText
                 ? { label, included: true, reason: 'included — never dropped', tokens: profileTokens, content: profileText }
-                : { label, included: false, reason: 'profile is empty', content: '' };
+                : { label, included: false, reason: 'profile is empty', tokens: null, content: '' };
         }
 
         if (label === STORY_STATE) {
             return storyText
                 ? { label, included: true, reason: 'included', tokens: storyTokens, content: storyText }
-                : { label, included: false, reason: 'no Story Bible entries selected', tokens: 0, content: '' };
+                : { label, included: false, reason: 'no Story Bible entries selected', tokens: null, content: '' };
         }
 
         if (label === LORE) {
@@ -741,7 +743,7 @@ export async function buildPrompt(action, {
             if (!context.lore?.attached) reason = 'no lorebooks attached';
             else if (!context.lore.loaded) reason = 'every attached lorebook failed to load';
             else if (context.tiers.lore.length) reason = 'all activated lore exceeded the optional cap';
-            return { label, included: false, reason, tokens: 0, content: '' };
+            return { label, included: false, reason, tokens: null, content: '' };
         }
 
         if (label === 'MANUSCRIPT') {
@@ -749,7 +751,7 @@ export async function buildPrompt(action, {
                 const reason = wholeChapterSelected
                     ? 'the whole chapter is already in [SELECTION]'
                     : config.needsSelection ? 'no room beside the selection' : 'no room for manuscript';
-                return { label, included: false, reason, tokens: 0, content: '' };
+                return { label, included: false, reason, tokens: null, content: '' };
             }
             return {
                 label,
@@ -765,18 +767,20 @@ export async function buildPrompt(action, {
         if (label === 'SELECTION') {
             return selectionText
                 ? { label, included: true, reason: 'included — never dropped', tokens: selectionTokens, content: selectionText }
-                : { label, included: false, reason: 'this action takes no selection', content: '' };
+                : { label, included: false, reason: 'this action takes no selection', tokens: null, content: '' };
         }
 
-        if (label === 'CURRENT WRITING INSTRUCTION') {
-            return { label, included: true, reason: 'included — never dropped', content: config.instruction };
+        if (label === 'CURRENT WRITING INSTRUCTION' || label === 'OUTPUT CONTRACT') {
+            const instruction = label === 'CURRENT WRITING INSTRUCTION';
+            const tokens = instruction ? instructionTokens : contractTokens;
+            return {
+                label, included: true, reason: 'included — never dropped',
+                content: instruction ? config.instruction : config.contract,
+                ...(tokens === null ? {} : { tokens }),
+            };
         }
 
-        if (label === 'OUTPUT CONTRACT') {
-            return { label, included: true, reason: 'included — never dropped', content: config.contract };
-        }
-
-        return { label, included: false, reason: DEFERRED_BLOCKS[label], content: '' };
+        return { label, included: false, reason: DEFERRED_BLOCKS[label], tokens: null, content: '' };
     });
 
     // The profile frames the request, while manuscript and selection remain
@@ -793,12 +797,23 @@ export async function buildPrompt(action, {
 
     const sentWords = countWords(fitted.text);
     const totalWords = countWords(text);
+    const hasAnchoredProse = config.needsSelection && !wholeChapterSelected && Boolean(fitted.text);
+    const proseSpan = {
+        sentWords, totalWords, wholeChapterSelected,
+        beforeWords: hasAnchoredProse ? countWords(text.slice(fit.prose.start, anchor.start)) : 0,
+        afterWords: hasAnchoredProse ? countWords(text.slice(anchor.end, fit.prose.end)) : 0,
+    };
     return {
         action,
+        api: budget.api,
+        model: budget.model,
+        tokenizerModel: budget.tokenizerModel,
+        recipeVersion: PROMPT_RECIPE_VERSION,
         messages,
         blocks,
         inputTokens: framingTokens + profileTokens + selectionTokens + storyTokens + loreTokens + fitted.tokens,
         framingTokens,
+        proseHeaderTokens: !phase3 && fitted.text ? proseOverhead : null,
         profileTokens,
         profileText,
         selectionTokens,
@@ -813,6 +828,7 @@ export async function buildPrompt(action, {
         trimmed: fitted.trimmed,
         sentWords,
         totalWords,
+        proseSpan,
         ...(fit.path === 'phase4' ? { retrieval: fit } : {}),
         ...(action === 'summarize' ? { summary: { sentWords, totalWords, trimmed: fitted.trimmed } } : {}),
     };

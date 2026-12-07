@@ -143,7 +143,7 @@
             attached(panel, missingBook).checked && attached(panel, missingBook).parentElement.textContent.includes('(missing)'));
         attached(panel, missingBook).click();
         attached(panel, mainBook).click();
-        check('the project form attaches the book', attached(panel, mainBook).checked && !attached(panel, missingBook));
+        check('the project form attaches the book', attached(panel, mainBook).checked && !attached(panel, missingBook).checked);
 
         part(panel, 'inspector-toggle').click();
         await waitFor(() => part(panel, 'inspector-wire').textContent.includes(initialFact), 'lore in the Inspector');

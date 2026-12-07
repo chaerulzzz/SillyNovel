@@ -44,7 +44,6 @@ import {
 import {
     ACTIONS,
     GenerateErrorKind,
-    PROMPT_BLOCKS,
     buildPrompt,
     renderProfileText,
     cancelGeneration,
@@ -57,6 +56,19 @@ import { validate } from './validate.js';
 import { autoSaveBible, flushBibleOnClose, getBibleForm, mountBible, refreshBibleChapters } from './bible-view.js';
 import { bibleRetrievalSignature, snapshotForRetrieval } from './bible-model.js';
 import { loadAttachedLore } from './worldinfo.js';
+import {
+    describeBudgetFigures,
+    describeEntryRow,
+    describeFigures,
+    describeHidden,
+    describeLoreReason,
+    describeLoreRow,
+    describeModel,
+    describePrompt,
+    figureRows,
+    inspectionTranscript,
+    summaryNotice,
+} from './inspection.js';
 
 const EXTENSION_NAME = 'sillynovel-writing';
 
@@ -1084,6 +1096,7 @@ let inspection = null;
  * request, so it must not disable the primary action.
  */
 let inspecting = false;
+let inspectionRequest = 0;
 
 /**
  * True from the moment an action is accepted until prompt measurement ends.
@@ -1568,8 +1581,9 @@ function renderTrimNote(panel, prompt) {
  * @param {object} prompt
  * @param {object} target
  * @param {object} inputs
+ * @param {object} context
  */
-function showPreflight(panel, prompt, target, inputs) {
+function showPreflight(panel, prompt, target, inputs, context) {
     const preflight = panel.querySelector('.sillynovel-preflight');
     const message = panel.querySelector('.sillynovel-preflight-message');
 
@@ -1580,7 +1594,7 @@ function showPreflight(panel, prompt, target, inputs) {
         return;
     }
 
-    pendingPreflight = { prompt, target, inputs };
+    pendingPreflight = { prompt, target, inputs, context };
 
     let scope = prompt.trimmed
         ? `the last ~${prompt.sentWords} words of this chapter (of ${prompt.totalWords})`
@@ -1615,23 +1629,29 @@ function showPreflight(panel, prompt, target, inputs) {
     renderActionBar(panel);
 }
 
-async function showMeasuredPrompt(panel, { prompt, target }, inputs) {
-    captureInspection(prompt, target, target.source, 'built');
+async function showMeasuredPrompt(panel, { prompt, target, error, context }, inputs) {
+    if (error) {
+        handleActionBuildError(panel, target, error, context, inputs.bible);
+        return;
+    }
+
+    captureInspection(prompt, target, target.source, 'built', context, inputs.bible);
     renderInspection(panel);
     renderTrimNote(panel, prompt);
 
     if (needsPreflight(prompt)) {
-        showPreflight(panel, prompt, target, inputs);
+        showPreflight(panel, prompt, target, inputs, context);
         return;
     }
 
-    await runGeneration(panel, prompt, target);
+    await runGeneration(panel, prompt, target, context, inputs.bible);
 }
 
 async function confirmPreflight(panel) {
     const confirmed = pendingPreflight;
     if (!confirmed || building) return;
-    const { target, prompt, inputs } = confirmed;
+    const { target, prompt, inputs, context } = confirmed;
+    inspectionRequest += 1;
     building = true;
     pendingPreflight = null;
     hidePreflight(panel);
@@ -1662,7 +1682,7 @@ async function confirmPreflight(panel) {
             return;
         }
 
-        await runGeneration(panel, prompt, target);
+        await runGeneration(panel, prompt, target, context, inputs.bible);
     } catch (error) {
         handleActionBuildError(panel, target, error);
     } finally {
@@ -1678,8 +1698,10 @@ async function confirmPreflight(panel) {
  * @param {{action: string, chapterId: string, chapterTitle: string, generation: number,
  *   source: string, profileSource: string,
  *   selection: {start: number, end: number, text: string}|null}} target
+ * @param {object} context
+ * @param {object} bible
  */
-async function runGeneration(panel, prompt, target) {
+async function runGeneration(panel, prompt, target, context, bible) {
     // ⚠️ The previous suggestion is superseded the moment a new one is asked
     // for. Leaving it on screen through the next generation leaves a live
     // Insert button over prose that is no longer the answer to the question
@@ -1690,7 +1712,7 @@ async function runGeneration(panel, prompt, target) {
     renderSuggestion(panel);
 
     const warning = loreWarning(target.loreFailures);
-    markInspectionSent(prompt, target);
+    markInspectionSent(prompt, target, context, bible);
     renderInspection(panel);
 
     // ⚠️ Started BEFORE the bar is painted, and awaited after. runAction
@@ -1767,9 +1789,7 @@ async function runGeneration(panel, prompt, target) {
         selection: target.selection,
         warnings: check.warnings,
         loreWarning: warning,
-        notice: prompt.summary?.trimmed
-            ? `Summary of the last ${prompt.summary.sentWords} of ${prompt.summary.totalWords} words — the chapter was too long to send in full.`
-            : '',
+        notice: summaryNotice(prompt.summary),
     };
 
     deliverSuggestion(panel, nextSuggestion, target.chapterTitle);
@@ -1867,6 +1887,7 @@ async function startAction(panel, action, presetSelection = null) {
     setSuggestionStatus(panel, null);
     setActionNote(panel, 'busy', 'Measuring the prompt…');
 
+    inspectionRequest += 1;
     building = true;
     renderActionBar(panel);
     renderInspectorControls(panel);
@@ -1921,7 +1942,8 @@ function capturePromptInputs(workspace, action, source, profile, selection = nul
 
 function actionTargetIsCurrent(panel, target) {
     return panel.isConnected && isCurrentTarget(target.generation, target.chapterId)
-        && getChapterNavigationToken() === target.navigationToken && !isChapterNavigationPending();
+        && getChapterNavigationToken() === target.navigationToken && !isChapterNavigationPending()
+        && (target.inspectionRequest === undefined || target.inspectionRequest === inspectionRequest);
 }
 
 function changedContextSources(signature) {
@@ -2048,12 +2070,21 @@ async function buildSnapshotPrompt(panel, inputs, loadedLore = null, expectedPre
             return { changes: ['the previous chapter'] };
         }
 
-        const prompt = await buildPrompt(action, {
-            manuscript: source, profile, selection: selection?.text ?? '',
-            selectionRange: selection, context: retrieved.selection,
-        });
+        let measured;
+        try {
+            measured = { prompt: await buildPrompt(action, {
+                manuscript: source, profile, selection: selection?.text ?? '',
+                selectionRange: selection, context: retrieved.selection,
+            }) };
+        } catch (error) {
+            if (error?.kind !== GenerateErrorKind.BUDGET) throw error;
+            measured = { error };
+        }
+
         const checked = await recheckPromptSources(panel, target);
-        if (!checked?.fallback) return { prompt, target, changes: checked?.changes ?? null };
+        if (!checked?.fallback) {
+            return { ...measured, target, context: retrieved.selection, changes: checked?.changes ?? null };
+        }
 
         // Each rebuild excludes at least one additional book. A recovered book
         // changes the signature and requires a fresh action.
@@ -2075,7 +2106,7 @@ function previousReadFailed(panel, error) {
     }
 }
 
-function handleActionBuildError(panel, target, error) {
+function handleActionBuildError(panel, target, error, context, bible) {
     const changes = actionSnapshotChanges(panel, target);
     if (!changes) return;
     if (changes.length) {
@@ -2085,7 +2116,7 @@ function handleActionBuildError(panel, target, error) {
         setActionNote(panel, 'error', error.message, () => { void startAction(panel, target.action, target.selection); });
     } else {
         setActionNote(panel, 'error', error?.message ?? 'That did not work.');
-        refusalInspection(panel, error, target, target.source);
+        refusalInspection(panel, error, target, target.source, context, bible);
         renderInspection(panel);
     }
 }
@@ -2383,30 +2414,7 @@ const INSPECTOR_NOTE = 'This is the prompt SillyNovel assembles, with macros exp
 /** The displayed counts precede prompt macros and the provider's chat envelope. */
 const COUNT_CAVEAT = 'Framing covers the writing instruction, output contract and any manuscript header. '
     + 'The other blocks show their measured token counts beside the text. The safety margin allows for '
-    + 'macro expansion and the provider’s chat envelope.';
-
-const RESERVE_SOURCE_LABEL = {
-    provider: 'from your API settings',
-    fallback: "SillyNovel's fallback — this backend exposes none",
-    'raised-by-sillynovel': 'raised by SillyNovel',
-};
-
-/**
- * The reply-reserve figure, saying where the number came from — and, when
- * SillyNovel raised it, what it was raised FROM, since that is the setting the
- * author can actually see in their API panel.
- *
- * @param {{reserveTokens: number|null, authorReserveTokens?: number|null, reserveSource: string}} figures
- */
-function reserveFigure(figures) {
-    const base = tokenFigure(figures.reserveTokens);
-
-    if (figures.reserveSource === 'raised-by-sillynovel' && typeof figures.authorReserveTokens === 'number') {
-        return `${base} · raised by SillyNovel from ${figures.authorReserveTokens.toLocaleString()} in your API settings`;
-    }
-
-    return `${base} · ${RESERVE_SOURCE_LABEL[figures.reserveSource] ?? 'source unknown'}`;
-}
+    + 'macro expansion and the provider’s chat envelope. Entry and lore counts use the same measurement.';
 
 /** @param {HTMLElement} panel */
 function isInspectorOpen(panel) {
@@ -2449,70 +2457,10 @@ function setInspectorStatus(panel, state, text, retry) {
     status.hidden = false;
 }
 
-/** @param {object} prompt @param {string} label */
-function blockFor(prompt, label) {
-    return prompt.blocks.find((block) => block.label === label) ?? null;
-}
-
-/**
- * The figures the Inspector may show, as a deliberate ALLOWLIST.
- *
- * ⚠️ AGENTS.md rule 13. This module never reaches into SillyTavern's context
- * or the settings object behind it; every figure here arrives as a number
- * already chosen by generate.js. Keep it that way — those settings sit beside
- * provider credentials, and an allowlist of numbers cannot become a key dump.
- * The guard is a grep over this file finding no such reads at all.
- *
- * @param {object} prompt a buildPrompt() result
- */
-function figuresFromPrompt(prompt) {
-    return {
-        action: prompt.action,
-        contextTokens: prompt.contextTokens,
-        reserveTokens: prompt.reserveTokens,
-        authorReserveTokens: prompt.authorReserveTokens ?? null,
-        reserveSource: prompt.reserveSource,
-        framingTokens: prompt.framingTokens,
-        profileTokens: prompt.profileTokens ?? null,
-        selectionTokens: prompt.selectionTokens ?? null,
-        marginTokens: prompt.marginTokens,
-        allowanceTokens: prompt.allowanceTokens,
-        manuscriptTokens: blockFor(prompt, 'MANUSCRIPT')?.tokens ?? null,
-        inputTokens: prompt.inputTokens,
-        trimmed: prompt.trimmed,
-        sentWords: prompt.sentWords,
-        totalWords: prompt.totalWords,
-    };
-}
-
-/**
- * The same shape, from what a BUDGET refusal knew when it was thrown.
- *
- * A null is "not reached before the refusal" and is rendered as such: at the
- * earliest throw site nothing has been counted at all, and saying so is the
- * report that the tokenizer never ran.
- *
- * @param {object} budget GenerateError.budget
- */
-function figuresFromBudget(budget) {
-    return {
-        action: budget.action ?? null,
-        contextTokens: budget.contextTokens,
-        reserveTokens: budget.reserveTokens,
-        authorReserveTokens: budget.authorReserveTokens ?? null,
-        reserveSource: budget.reserveSource,
-        framingTokens: budget.framingTokens,
-        profileTokens: budget.profileTokens ?? null,
-        selectionTokens: budget.selectionTokens ?? null,
-        marginTokens: budget.marginTokens,
-        allowanceTokens: budget.allowanceTokens,
-        manuscriptTokens: null,
-        inputTokens: null,
-        trimmed: false,
-        sentWords: null,
-        totalWords: null,
-    };
-}
+// ⚠️ AGENTS.md rule 13. This module never reaches into SillyTavern's context or
+// the settings object behind it; the figures arrive as numbers already chosen
+// by generate.js, through inspection.js's allowlist. The guard is a grep over
+// this file finding no such reads at all.
 
 /**
  * Store what the Inspector will show.
@@ -2528,8 +2476,11 @@ function figuresFromBudget(budget) {
  * @param {{chapterId: string, generation: number}} target
  * @param {string} source the manuscript the prompt was built from
  * @param {'built'|'sent'} origin
+ * @param {object} context
+ * @param {object} bible
  */
-function captureInspection(prompt, target, source, origin) {
+function captureInspection(prompt, target, source, origin, context, bible) {
+    const details = describePrompt(prompt, context);
     inspection = {
         origin,
         action: prompt.action,
@@ -2539,10 +2490,16 @@ function captureInspection(prompt, target, source, origin) {
         profileSource: prompt.profileText ?? '',
         contextSignature: target.contextSignature,
         loreWarning: loreWarning(target.loreFailures),
+        entries: details.entries,
+        lore: details.lore,
+        hidden: describeHidden(context, bible),
+        trimming: details.trimming,
+        model: describeModel(prompt),
+        recipeVersion: prompt.recipeVersion,
         chapterId: target.chapterId,
         generation: target.generation,
         messages: expandForDisplay(prompt.messages).map((message, index) => {
-            const block = blockFor(prompt, message.label);
+            const block = details.blocks.find(({ label }) => label === message.label);
 
             return {
                 position: index + 1,
@@ -2552,15 +2509,11 @@ function captureInspection(prompt, target, source, origin) {
                 failed: message.failed,
                 text: message.content,
                 reason: block?.reason ?? '',
-                tokenLabel: typeof block?.tokens === 'number'
-                    ? `${block.tokens.toLocaleString()} tokens`
-                    : 'counted with the framing',
+                tokenLabel: block?.tokenLabel ?? 'counted with the framing',
             };
         }),
-        excluded: prompt.blocks
-            .filter((block) => !block.included)
-            .map((block) => ({ label: block.label, reason: block.reason })),
-        figures: figuresFromPrompt(prompt),
+        excluded: details.blocks.filter((block) => !block.included),
+        figures: describeFigures(prompt, details.framingHeaderTokens),
         refusal: null,
     };
 }
@@ -2573,8 +2526,10 @@ function captureInspection(prompt, target, source, origin) {
  * @param {unknown} error
  * @param {{chapterId: string, generation: number}} target
  * @param {string} source
+ * @param {object} [context]
+ * @param {object} [bible]
  */
-function refusalInspection(panel, error, target, source) {
+function refusalInspection(panel, error, target, source, context, bible) {
     const kind = error?.kind ?? null;
 
     // Not a refusal at all: a getTokenCountAsync round trip can fail outright,
@@ -2594,6 +2549,7 @@ function refusalInspection(panel, error, target, source) {
     }
 
     const budget = error?.budget ?? null;
+    const details = describePrompt(null, context, budget);
 
     inspection = {
         origin: 'built',
@@ -2604,15 +2560,14 @@ function refusalInspection(panel, error, target, source) {
         chapterId: target.chapterId,
         generation: target.generation,
         messages: [],
-        // ⚠️ These reasons are generated HERE rather than by generate.js, a
-        // deliberate exception to ARCHITECTURE.md:162-163. That rule asks the
-        // assembler to record a reason per block; on this path there is no
-        // assembled prompt for it to have recorded reasons about.
-        excluded: PROMPT_BLOCKS.map((label) => ({
-            label,
-            reason: 'not assembled — the prompt was refused before assembly',
-        })),
-        figures: budget ? figuresFromBudget(budget) : null,
+        excluded: details.blocks,
+        entries: details.entries,
+        lore: details.lore,
+        hidden: describeHidden(context, bible),
+        trimming: details.trimming,
+        model: budget ? describeModel(budget) : [],
+        recipeVersion: budget?.recipeVersion,
+        figures: budget ? describeBudgetFigures(budget) : null,
         refusal: {
             message: error?.message ?? 'The prompt could not be assembled.',
             kind,
@@ -2624,12 +2579,12 @@ function refusalInspection(panel, error, target, source) {
     }
 }
 
-function markInspectionSent(prompt, target) {
+function markInspectionSent(prompt, target, context, bible) {
     // Reuse the existing macro sample if it belongs to the same assembly.
     if (inspection?.contextSignature === target.contextSignature && !inspection.staleContext) {
         inspection.origin = 'sent';
     } else {
-        captureInspection(prompt, target, target.source, 'sent');
+        captureInspection(prompt, target, target.source, 'sent', context, bible);
     }
 }
 
@@ -2646,6 +2601,7 @@ async function buildInspection(panel) {
     const source = editorOf(panel)?.value ?? '';
     const inputs = capturePromptInputs(workspace, 'continue', source, readProfileForm(panel));
     const { target } = inputs;
+    target.inspectionRequest = ++inspectionRequest;
     const retry = () => { void buildInspection(panel); };
     const changedStatus = (changes) => {
         setInspectorStatus(panel, 'error', bibleUnavailableMessage()
@@ -2665,7 +2621,11 @@ async function buildInspection(panel) {
             changedStatus(changes);
             return;
         }
-        captureInspection(result.prompt, result.target, source, 'built');
+        if (result.error) {
+            refusalInspection(panel, result.error, result.target, source, result.context, inputs.bible);
+            return;
+        }
+        captureInspection(result.prompt, result.target, source, 'built', result.context, inputs.bible);
         setInspectorStatus(panel, null);
     } catch (error) {
         const changes = actionSnapshotChanges(panel, target);
@@ -2718,16 +2678,31 @@ function invalidateInspectionContext(panel, changes) {
     inspection.excluded = [];
     inspection.refusal = null;
     inspection.figures = null;
+    inspection.entries = null;
+    inspection.lore = null;
+    inspection.hidden = [];
+    inspection.model = [];
+    inspection.trimming = [];
+    inspection.recipeVersion = null;
+    inspection.loreWarning = '';
     // Clear the old payload even when the Inspector is collapsed.
     renderInspectorNote(panel);
     renderInspectorWire(panel);
     renderInspectorRefusal(panel);
     renderInspectorFigures(panel);
+    renderInspectorDetails(panel);
     renderInspectorExcluded(panel);
     renderInspectorControls(panel);
 }
 
-/** A local comparison only. Editor keystrokes skip the unchanged Bible. */
+/**
+ * A local comparison only. Editor keystrokes skip the unchanged Bible.
+ *
+ * ⚠️ Only R4 sources (Bible, order, previous chapter, lorebooks) wipe the
+ * capture: they can change what is hidden. A chapter or profile edit only
+ * flags it, computed fresh here and never latched, so Insert keeps the prompt
+ * that was just sent and an undo clears the banner.
+ */
 function renderInspectorStale(panel, checkContext = true) {
     const stale = panel.querySelector('.sillynovel-inspector-stale');
     if (!stale) return;
@@ -2737,15 +2712,15 @@ function renderInspectorStale(panel, checkContext = true) {
     const editor = editorOf(panel);
     if (!inspection || !editor) {
         stale.hidden = true;
+        stale.textContent = '';
         return;
     }
-    const changed = [...(inspection.staleContext ?? [])];
-    if (editor.value !== inspection.source) changed.push('the chapter');
-    if (renderProfileText(readProfileForm(panel)) !== inspection.profileSource) changed.push('the Writing Profile');
-    stale.hidden = changed.length === 0;
-    if (!stale.hidden) {
-        stale.textContent = `Prompt sources changed (${changed.join(', ')}) after this was built. Refresh to rebuild.`;
-    }
+    const reasons = [...(inspection.staleContext ?? [])];
+    if (editor.value !== inspection.source) reasons.push('the chapter');
+    if (renderProfileText(readProfileForm(panel)) !== inspection.profileSource) reasons.push('the Writing Profile');
+    stale.hidden = reasons.length === 0;
+    stale.textContent = stale.hidden ? ''
+        : `Prompt sources changed (${reasons.join(', ')}) after this was built. Refresh to rebuild.`;
 }
 
 /** @param {HTMLElement} panel */
@@ -2783,13 +2758,6 @@ function renderInspectorRefusal(panel) {
     box.hidden = refusal === null;
 }
 
-/** @param {number|null} value */
-function tokenFigure(value) {
-    return typeof value === 'number'
-        ? `${value.toLocaleString()} tokens`
-        : 'not reached — the refusal came first';
-}
-
 /** @param {HTMLElement} panel */
 function renderInspectorFigures(panel) {
     const list = panel.querySelector('.sillynovel-inspector-figures');
@@ -2811,27 +2779,7 @@ function renderInspectorFigures(panel) {
         return;
     }
 
-    let manuscript = tokenFigure(figures.manuscriptTokens);
-    if (figures.trimmed && typeof figures.sentWords === 'number') {
-        manuscript += ACTIONS[figures.action]?.needsSelection
-            ? ` · ~${figures.sentWords.toLocaleString()} words of context centered on the selection`
-            : ` · last ~${figures.sentWords.toLocaleString()} words of ${figures.totalWords.toLocaleString()}`;
-    }
-
-    const rows = [
-        ['Action', ACTIONS[figures.action]?.label ?? 'not reached — the refusal came first'],
-        ['Context size', tokenFigure(figures.contextTokens)],
-        ['Reply reserve', reserveFigure(figures)],
-        ['Framing', tokenFigure(figures.framingTokens)],
-        ['Writing Profile', figures.profileTokens === 0 ? 'empty — not sent' : tokenFigure(figures.profileTokens)],
-        ['Selection', figures.selectionTokens === 0
-            ? 'none — this action takes no selection'
-            : tokenFigure(figures.selectionTokens)],
-        ['Safety margin', tokenFigure(figures.marginTokens)],
-        ['Room left for the manuscript', tokenFigure(figures.allowanceTokens)],
-        ['Manuscript sent', manuscript],
-        ['Total input', tokenFigure(figures.inputTokens)],
-    ];
+    const rows = figureRows(figures);
 
     list.replaceChildren(...rows.map(([label, value]) => {
         const item = document.createElement('li');
@@ -2855,6 +2803,41 @@ function renderInspectorFigures(panel) {
     }
 }
 
+function renderInspectorRows(panel, part, rows) {
+    const section = panel.querySelector(`.sillynovel-inspector-${part}`);
+    const list = section?.querySelector('ul');
+    if (!list) return;
+    list.replaceChildren(...rows.map(({ label, value }) => {
+        const item = document.createElement('li');
+        const name = document.createElement('span');
+        const detail = document.createElement('span');
+        name.textContent = label;
+        detail.textContent = value;
+        item.append(name, detail);
+        return item;
+    }));
+    section.hidden = rows.length === 0;
+}
+
+function renderInspectorDetails(panel) {
+    const { entries, lore, hidden, model, trimming } = inspection ?? {};
+    const entryRows = entries?.rows.map(describeEntryRow) ?? [];
+    if (entries?.note) {
+        entryRows.push({ label: 'Context', value: entries.note });
+    } else if (entries?.unmatched) {
+        entryRows.push({ label: 'No match', value: entries.unmatched.toLocaleString() });
+    }
+    const loreRows = lore?.rows.map(describeLoreRow) ?? [];
+    for (const { reason, count } of lore?.counts ?? []) {
+        loreRows.push({ label: describeLoreReason(reason), value: count.toLocaleString() });
+    }
+    renderInspectorRows(panel, 'entries', entryRows);
+    renderInspectorRows(panel, 'lore', loreRows);
+    renderInspectorRows(panel, 'hidden', hidden ?? []);
+    renderInspectorRows(panel, 'model', model ?? []);
+    renderInspectorRows(panel, 'trimming', trimming ?? []);
+}
+
 /** @param {HTMLElement} panel */
 function renderInspectorExcluded(panel) {
     const list = panel.querySelector('.sillynovel-inspector-blocks');
@@ -2864,7 +2847,7 @@ function renderInspectorExcluded(panel) {
     if (list) {
         list.replaceChildren(...excluded.map((block) => {
             const item = document.createElement('li');
-            item.textContent = `[${block.label}] — ${block.reason}`;
+            item.textContent = `[${block.label}] — ${[block.reason, block.tokenLabel].filter(Boolean).join(' · ')}`;
             return item;
         }));
     }
@@ -2952,6 +2935,7 @@ function renderInspection(panel) {
     renderInspectorNote(panel);
     renderInspectorRefusal(panel);
     renderInspectorFigures(panel);
+    renderInspectorDetails(panel);
     renderInspectorExcluded(panel);
     renderInspectorWire(panel);
 }
@@ -2968,53 +2952,28 @@ function renderInspection(panel) {
  * @param {HTMLElement} panel
  */
 function clearInspection(panel) {
+    inspectionRequest += 1;
     inspection = null;
     setInspectorStatus(panel, null);
     renderInspection(panel);
     renderInspectorControls(panel);
 }
 
-/**
- * A role-annotated transcript, not JSON.
- *
- * JSON.stringify escapes every newline, which turns a full chapter into one
- * unreadable line — the opposite of what a region that exists to be pasted
- * into a diff is for. The separators cost paste-ready fidelity: this cannot be
- * dropped verbatim into a playground, and it is not meant to be.
- */
-function inspectionTranscript() {
-    if (!inspection) {
-        return '';
-    }
-
-    const label = ACTIONS[inspection.action]?.label ?? 'action';
-    const lines = [
-        inspection.origin === 'sent'
-            ? `SillyNovel — the prompt assembled and sent for the last ${label}`
-            : 'SillyNovel — prompt built from the editor; nothing was sent',
-        '',
-    ];
-
-    for (const message of inspection.messages) {
-        lines.push(`--- ${message.position} · ${message.role} ---`, message.text, '');
-    }
-
-    if (inspection.excluded.length > 0) {
-        lines.push('--- not sent ---');
-
-        for (const block of inspection.excluded) {
-            lines.push(`[${block.label}] — ${block.reason}`);
-        }
-    }
-
-    return lines.join('\n');
-}
-
 /** @param {HTMLElement} panel */
 async function copyInspection(panel) {
     renderInspectorStale(panel);
-    if (!inspection?.messages.length) return;
-    const text = inspectionTranscript();
+    const capture = inspection;
+    if (!capture?.messages.length) return;
+    const text = inspectionTranscript({
+        messages: capture.messages,
+        excluded: capture.excluded,
+        entries: capture.entries?.rows ?? [],
+        lore: capture.lore?.rows ?? [],
+        model: capture.model,
+        recipeVersion: capture.recipeVersion,
+        actionLabel: ACTIONS[capture.action]?.label ?? 'action',
+        origin: capture.origin,
+    });
 
     if (!text) {
         return;
@@ -3022,7 +2981,7 @@ async function copyInspection(panel) {
 
     const copied = await copyToClipboard(text);
 
-    if (!panel.isConnected) {
+    if (!panel.isConnected || inspection !== capture || capture.staleContext) {
         return;
     }
 
@@ -3549,9 +3508,8 @@ export function flushOnClose() {
     lastSeenText.clear();
     arrivedWhileClosed = null;
     pendingPreflight = null;
-    // The rendered prompt is view state too, and it holds a copy of the
-    // manuscript. It goes when the panel goes.
-    inspection = null;
+    // Clear author-only rows and the prompt before the panel leaves the DOM.
+    clearInspection(panel);
 
     // Flush the local copy first and unconditionally. The ~500 ms timer may not
     // have fired for the last keystrokes, and unlike the server save this one

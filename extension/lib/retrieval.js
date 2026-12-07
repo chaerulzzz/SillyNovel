@@ -611,10 +611,11 @@ async function fitProse(text, ranges, allowance, countTokens, fullTokens, anchor
  *
  * Output:
  * - `ok`, `path` ('phase3' or 'phase4');
- * - `refusal`: `{kind, entryIds, names}` or null;
+ * - `refusal`: `{kind, entryIds, names, entries}` or null. Entries report measured tokens
+ *   through the first protected overflow and null for later unmeasured entries;
  * - `prose`: `{start, end, tokens}`;
  * - `included`: `[{id, tier, tokens}]`;
- * - `excluded`: `[{id, tier, reason}]`;
+ * - `excluded`: `[{id, tier, reason}]`, with measured tokens on optional-cap exclusions;
  * - `optionalTokens`, `optionalCapTokens`.
  *
  * @param {object} input
@@ -628,9 +629,13 @@ export async function fitContext({
 
     let remaining = contextTokens - reserveTokens - marginTokens;
     for (const block of fixed) remaining -= block.tokens ?? await countTokens(block.text);
-    const refusal = (kind, entryIds = []) => ({
+    const refusal = (kind, entries = []) => ({
         ok: false, path: 'phase4',
-        refusal: { kind, entryIds, names: entryIds.map((id) => selection.views[id].name) },
+        refusal: {
+            kind, entries,
+            entryIds: entries.map(({ id }) => id),
+            names: entries.map(({ name }) => name),
+        },
     });
     if (remaining < 0) return refusal('fixed');
 
@@ -658,12 +663,20 @@ export async function fitContext({
         else hasStory = true;
     }
 
-    for (const tier of ['pinned', 'cast']) {
+    const protectedTiers = ['pinned', 'cast'];
+    for (const tier of protectedTiers) {
         for (const id of selection.tiers[tier]) {
             const entry = await countEntry(tier, id);
             remaining -= entry.tokens;
             if (remaining < minimum) {
-                return refusal('protected', [...selection.tiers.pinned, ...selection.tiers.cast]);
+                const measured = new Map([...included, entry].map(({ id, tokens }) => [id, tokens]));
+                const entries = protectedTiers.flatMap((entryTier) => selection.tiers[entryTier].map((entryId) => ({
+                    id: entryId,
+                    name: selection.views[entryId].name,
+                    tier: entryTier,
+                    tokens: measured.get(entryId) ?? null,
+                })));
+                return refusal('protected', entries);
             }
             include(entry);
         }
@@ -685,7 +698,7 @@ export async function fitContext({
                 include(entry);
                 optionalTokens += entry.tokens;
             } else {
-                excluded.push({ id, tier, reason: 'optional-cap' });
+                excluded.push({ id, tier, reason: 'optional-cap', tokens: entry.tokens });
             }
         }
     }

@@ -14,6 +14,32 @@ A `MODULE_TYPELESS_PACKAGE_JSON` warning on stderr is harmless: it comes from a
 `package.json` with no `"type"` above the repository (in the home directory),
 and Node re-parses the extension's ES modules correctly.
 
+## Checkpoint 8 verification
+
+Run the Node suite on Node 24 at zero model cost.
+
+```bash
+node --test tests/phase-4/*.test.js
+```
+
+The Inspector tests cover per-block counts, capped entries, grouped lore
+reasons, hidden relationships, protected refusals, model fallbacks, and
+manuscript spans for anchored actions. Four Phase 7 cases remain skipped.
+
+Reload the extension in an authenticated SillyTavern tab. With the workspace
+closed, paste `inspector.console.js` into DevTools. The harness drives Refresh,
+Continue, and Rewrite through the workspace. It compares the Inspector's
+message sample with the messages received by the stubbed `generateRaw`,
+then checks a protected refusal, native disclosure state, visibility
+invalidation while collapsed, and the clipboard and DOM privacy boundaries.
+It also checks that Insert keeps the sent prompt with a stale banner naming
+the chapter, and that typing then undoing clears the banner.
+The fixture uses stubbed storage and generation at zero model cost.
+
+Re-run `worldinfo.console.js`, `prompt-integration.console.js`, and the
+unchanged Phase 3 harnesses. A browser reload picks up this extension update.
+`worldinfo.console.js` runs as committed; no line needs patching by hand.
+
 ## Checkpoint 7 verification
 
 On Node 24, run `node --test tests/phase-4/*.test.js`. The World Info

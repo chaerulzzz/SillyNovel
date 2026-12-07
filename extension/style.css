@@ -829,6 +829,30 @@ body.sillynovel-panel-open.sillynovel-panel-maximized #character_popup {
     white-space: nowrap;
 }
 
+.sillynovel-inspector-detail {
+    margin: 8px 0;
+}
+
+.sillynovel-inspector-detail > summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.sillynovel-inspector-detail-rows {
+    list-style: none;
+    margin: 4px 0 8px;
+    padding: 0;
+    font-size: calc(var(--mainFontSize) * 0.9);
+}
+
+.sillynovel-inspector-detail-rows li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    gap: 12px;
+    padding: 2px 0;
+    overflow-wrap: anywhere;
+}
+
 .sillynovel-inspector-wire {
     list-style: none;
     margin: 0;

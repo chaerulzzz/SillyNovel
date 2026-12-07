@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ACTIONS, buildPrompt, expandForDisplay } from '../../extension/lib/generate.js';
+import { ACTIONS, buildPrompt, expandForDisplay, PROMPT_RECIPE_VERSION } from '../../extension/lib/generate.js';
 import { selectContext } from '../../extension/lib/retrieval.js';
 import { CH, filler, makeEntry, words } from './fixtures/load.js';
 
@@ -66,7 +66,7 @@ test('the allowlisted story block respects visibility for every action and Copy 
                 manuscript, selection: 'Mara', selectionRange: range, profile: { voice: 'Clear' }, context,
             });
             const display = expandForDisplay(prompt.messages);
-            const both = JSON.stringify([prompt.messages, display]);
+            const both = JSON.stringify([prompt.messages, display, prompt.retrieval]);
             assert.doesNotMatch(both, /PrivateName|PrivateAlias|PrivateDescription|PrivateKnowledge|private-relationship-label/, action);
             assert.equal(both.includes('RevealFact'), chapterId === CH.ch03, action);
             assert.equal(both.includes('RevealName'), chapterId === CH.ch03, action);
@@ -79,19 +79,38 @@ test('the allowlisted story block respects visibility for every action and Copy 
     }
 });
 
-test('a protected refusal names the visible entries only', async (t) => {
+test('protected refusals expose measured counts and only hidden identifiers for every action', async (t) => {
     stubHost(t, { size: 1500, model: 'protected' });
-    const manuscript = filler(800);
-    const context = selectedContext('continue', manuscript, [
-        makeEntry({ id: 'visible', name: 'VisiblePin', description: filler(600), pinned: true }),
-        makeEntry({ id: 'hidden', name: 'PrivatePin', description: filler(600), aiVisible: false, pinned: true }),
-    ]);
-    await assert.rejects(buildPrompt('continue', { manuscript, context }), (error) => {
-        assert.equal(error.kind, 'budget');
-        assert.match(error.message, /VisiblePin/);
-        assert.doesNotMatch(error.message, /PrivatePin/);
-        return true;
-    });
+    const manuscript = `Mara ${filler(800)}`;
+    const range = { start: 0, end: 4 };
+    const entries = [
+        makeEntry({ id: 'first', name: 'AVisible', description: 'Short fact.', pinned: true,
+            relationships: [{ targetId: 'hidden', label: 'PrivateRelationship' }] }),
+        makeEntry({ id: 'overflow', name: 'BOverflow', description: filler(600), pinned: true }),
+        makeEntry({ id: 'later', name: 'CLater', description: 'A later entry.', pinned: true }),
+        makeEntry({ id: 'cast', name: 'Mara' }),
+        makeEntry({ id: 'hidden', name: 'PrivatePin', aiVisible: false, pinned: true,
+            aliases: ['PrivateAlias'], description: 'PrivateDescription', knowledgeNote: 'PrivateKnowledge' }),
+    ];
+    for (const action of Object.keys(ACTIONS)) {
+        const context = selectedContext(action, manuscript, entries, CH.ch03, range);
+        await assert.rejects(buildPrompt(action, { manuscript, selection: 'Mara', selectionRange: range, context }), (error) => {
+            assert.equal(error.kind, 'budget');
+            assert.match(error.message, /AVisible, BOverflow, CLater, Mara/);
+            assert.doesNotMatch(error.message, /PrivatePin/);
+            assert.equal(error.budget.recipeVersion, PROMPT_RECIPE_VERSION);
+            assert.deepEqual(error.budget.refusal, { kind: 'protected', entries: [
+                { id: 'first', name: 'AVisible', tier: 'pinned', tokens: 7 },
+                { id: 'overflow', name: 'BOverflow', tier: 'pinned', tokens: 602 },
+                { id: 'later', name: 'CLater', tier: 'pinned', tokens: null },
+                { id: 'cast', name: 'Mara', tier: 'cast', tokens: null },
+            ] });
+            assert.deepEqual(error.budget.hidden, [{ id: 'hidden', reason: 'author-only' }]);
+            assert.deepEqual(error.budget.droppedRelationships, [{ from: 'first', targetId: 'hidden', reason: 'hidden-target' }]);
+            assert.doesNotMatch(JSON.stringify(error.budget), /PrivatePin|PrivateAlias|PrivateDescription|PrivateKnowledge|PrivateRelationship/);
+            return true;
+        });
+    }
 });
 
 test('empty-Bible Continue keeps the Phase 3 prompt, framing, and refusal behavior', async (t) => {
@@ -105,6 +124,9 @@ test('empty-Bible Continue keeps the Phase 3 prompt, framing, and refusal behavi
         { role: 'system', content: '[OUTPUT CONTRACT]\nReply with the continuation prose only. No preamble, no commentary, no headings, no quotation marks around the whole reply, and no restatement of what came before. Begin exactly where the manuscript stops.' },
     ]);
     assert.equal(prompt.framingTokens, 60);
+    for (const label of ['CURRENT WRITING INSTRUCTION', 'OUTPUT CONTRACT']) {
+        assert.equal(prompt.blocks.find((block) => block.label === label).tokens, undefined);
+    }
     assert.equal(prompt.inputTokens, 64);
     assert.equal(host.calls.length, 2);
     assert.equal(context.needsText, null);
@@ -141,6 +163,11 @@ test('empty Phase 4 actions omit the story block and keep token arithmetic', asy
     for (const action of ['rewrite', 'expand', 'summarize', 'brainstorm']) {
         const prompt = await buildPrompt(action, { manuscript: 'First. Second. Third.', selection: 'Second.' });
         assert.equal(story(prompt), undefined);
+        for (const label of ['CURRENT WRITING INSTRUCTION', 'OUTPUT CONTRACT']) {
+            const message = prompt.messages.find(({ content }) => content.startsWith(`[${label}]\n`));
+            assert.equal(prompt.blocks.find((block) => block.label === label).tokens, words(message.content).length);
+        }
+        assert.ok(prompt.blocks.filter(({ included }) => !included).every(({ tokens }) => tokens === null));
         const measured = prompt.messages.reduce((sum, { content }) => sum + words(content).length, 0);
         assert.equal(prompt.inputTokens, measured, action);
     }
@@ -154,6 +181,9 @@ test('Rewrite and Expand preserve original selection offsets and spill at the ch
     for (const action of ['rewrite', 'expand']) {
         const explicit = await buildPrompt(action, { manuscript, selection, selectionRange: { start, end: start + selection.length } });
         assert.match(prose(explicit).content, /before.*Revise these words.*after/);
+        assert.equal(explicit.proseSpan.beforeWords, words(manuscript.slice(explicit.retrieval.prose.start, start)).length);
+        assert.equal(explicit.proseSpan.afterWords, words(manuscript.slice(start + selection.length, explicit.retrieval.prose.end)).length);
+        assert.ok(explicit.proseSpan.beforeWords > 0 && explicit.proseSpan.afterWords > 0, action);
         const implicit = await buildPrompt(action, { manuscript, selection });
         assert.match(prose(implicit).content, /^Revise these words\. far/);
         assert.doesNotMatch(prose(implicit).content, /after/);
@@ -185,6 +215,9 @@ test('selecting the whole chapter omits manuscript without marking it trimmed, w
         assert.equal(prose(whole).included, false, action);
         assert.equal(prose(whole).reason, 'the whole chapter is already in [SELECTION]', action);
         assert.equal(whole.trimmed, false, action);
+        assert.deepEqual(whole.proseSpan, {
+            sentWords: 0, totalWords: words(full).length, beforeWords: 0, afterWords: 0, wholeChapterSelected: true,
+        });
         assert.ok(!whole.messages.some(({ content }) => content.startsWith('[MANUSCRIPT]\n')), action);
         assert.equal(whole.inputTokens, whole.messages.reduce((n, { content }) => n + words(content).length, 0), action);
 
@@ -272,7 +305,7 @@ test('direct story matches take the optional cap before lore', async (t) => {
     assert.ok(story(prompt));
     assert.equal(loreMessage(prompt), undefined);
     assert.deepEqual(prompt.retrieval.included.map(({ id, tier }) => [id, tier]), [['direct-beacon', 'direct']]);
-    assert.deepEqual(prompt.retrieval.excluded, [{ id: 'Fixture Lore#0', tier: 'lore', reason: 'optional-cap' }]);
+    assert.deepEqual(prompt.retrieval.excluded, [{ id: 'Fixture Lore#0', tier: 'lore', reason: 'optional-cap', tokens: 46 }]);
     assert.ok(prompt.retrieval.optionalTokens <= prompt.retrieval.optionalCapTokens);
     assert.equal(loreBlock(prompt).reason, 'all activated lore exceeded the optional cap');
 });
@@ -290,7 +323,7 @@ test('the LORE block distinguishes absent, failed and inactive attachments', asy
         const prompt = await buildPrompt('continue', { manuscript, context });
         assert.equal(loreMessage(prompt), undefined, reason);
         assert.equal(loreBlock(prompt).reason, reason);
-        assert.equal(loreBlock(prompt).tokens, 0, reason);
+        assert.equal(loreBlock(prompt).tokens, null, reason);
         assert.equal(prompt.retrieval?.path, reason === 'no lorebooks attached' ? undefined : 'phase4', reason);
     }
 });
