@@ -7,8 +7,9 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    addEntry, buildPayload, createForm, formToText, hasBlankSavedName, isSaveable, parseAliases, pendingEntries,
-    reconcile, relationshipTargets, removeEntry, serializeForm, serializeSaved, sharedCharacterAliases, takeSnapshot,
+    addEntry, bibleRetrievalSignature, buildPayload, createForm, formToText, hasBlankSavedName, isSaveable, parseAliases,
+    pendingEntries, reconcile, relationshipTargets, removeEntry, serializeForm, serializeSaved, sharedCharacterAliases,
+    snapshotForRetrieval, takeSnapshot,
 } from '../../extension/lib/bible-model.js';
 
 const ID = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -30,6 +31,52 @@ function added(form, name) {
 function serverAnswers(payload, nextId) {
     return { lorebooks: payload.lorebooks, entries: payload.entries.map((e) => ({ id: e.id ?? nextId(), ...e })) };
 }
+
+describe('the live Bible used by retrieval', () => {
+    test('projects named unsaved entries and drops unnamed entries and blank relationships', () => {
+        const form = createForm({ entries: [stored()], lorebooks: ['Greywater Lore'] });
+        const first = added(form, 'Tomas');
+        const second = added(form, 'Rose');
+        addEntry(form).pinned = true;
+        first.relationships.push({ targetId: '', label: 'draft label' }, { targetId: ID(1), label: 'trusts' });
+        first.aliases.push('Captain');
+        const snapshot = snapshotForRetrieval(form);
+        first.aliases.push('later edit');
+
+        assert.deepEqual(snapshot.entries.map(({ id }) => id), [ID(1), first.key, second.key]);
+        assert.deepEqual(snapshot.entries[1].aliases, ['Captain']);
+        assert.deepEqual(snapshot.entries[1].relationships, [{ targetId: ID(1), label: 'trusts' }]);
+        assert.deepEqual(snapshot.lorebooks, ['Greywater Lore']);
+    });
+
+    test('an unsaved edit changes the signature, but first-save id assignment does not', () => {
+        const form = emptyForm();
+        const entry = added(form, 'Mara');
+        const sign = () => bibleRetrievalSignature(snapshotForRetrieval(form));
+        const original = sign();
+        entry.aiVisible = false;
+        const hidden = sign();
+        assert.notEqual(hidden, original);
+        const request = takeSnapshot(form);
+        reconcile(form, request, serverAnswers(request.payload, () => ID(3)));
+        assert.equal(sign(), hidden);
+    });
+
+    test('preserves the meaning of a relationship target in the signature', () => {
+        const form = createForm({
+            entries: [
+                stored({ relationships: [{ targetId: ID(2), label: 'trusts' }] }),
+                stored({ id: ID(2), name: 'Tomas' }),
+                stored({ id: ID(3), name: 'Rose', aiVisible: false }),
+            ],
+            lorebooks: [],
+        });
+        const sign = () => bibleRetrievalSignature(snapshotForRetrieval(form));
+        const original = sign();
+        [form.entries[1].id, form.entries[2].id] = [ID(3), ID(2)];
+        assert.notEqual(sign(), original);
+    });
+});
 
 describe('a form round-trips a saved document', () => {
     test('nothing reads as dirty after loading, even with unknown fields stored', () => {

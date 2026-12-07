@@ -177,6 +177,40 @@ function knownFields(entry) {
     };
 }
 
+function fieldsWithChosenRelationships(entry) {
+    const fields = knownFields(entry);
+    fields.relationships = fields.relationships.filter(({ targetId }) => targetId !== '');
+    return fields;
+}
+
+/** Copy the named entries from the live form, including entries awaiting an id. */
+export function snapshotForRetrieval(form) {
+    return {
+        entries: (form?.entries ?? []).filter((entry) => entry.name.trim() !== '').map((entry) => ({
+            id: entry.id ?? entry.key,
+            ...fieldsWithChosenRelationships(entry),
+            aliases: [...entry.aliases],
+        })),
+        lorebooks: [...(form?.lorebooks ?? [])],
+    };
+}
+
+/** First-save ID reconciliation is invisible to an already measured prompt. */
+export function bibleRetrievalSignature({ entries, lorebooks }) {
+    const positions = new Map(entries.map(({ id }, index) => [id, index]));
+    return JSON.stringify({
+        lorebooks,
+        entries: entries.map(({ id, relationships, ...fields }) => ({
+            ...fields,
+            // The target position also detects a saved UUID being attached to a different entry.
+            relationships: relationships.map((relationship) => ({
+                ...relationship,
+                targetPosition: positions.get(relationship.targetId) ?? null,
+            })),
+        })),
+    });
+}
+
 /**
  * What a save would send: saveable entries only, with no local keys, and a
  * relationship row counted only once its target has been chosen.
@@ -188,8 +222,7 @@ export function buildPayload(form) {
     return {
         lorebooks: [...form.lorebooks],
         entries: form.entries.filter(isSaveable).map((entry) => {
-            const known = knownFields(entry);
-            known.relationships = known.relationships.filter((r) => r.targetId !== '');
+            const known = fieldsWithChosenRelationships(entry);
             return entry.id === null ? known : { id: entry.id, ...known };
         }),
     };

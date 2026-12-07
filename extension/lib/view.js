@@ -17,6 +17,8 @@ import {
     clearNotesOversizeHalt,
     clearOversizeHalt,
     declineOffer,
+    getBibleHalt,
+    getChapterNavigationToken,
     getHalt,
     getNotes,
     getNotesHalt,
@@ -26,11 +28,14 @@ import {
     getWorkspaceGeneration,
     isChapterNavigationPending,
     isCurrentTarget,
+    loadRetrievalContext,
+    PreviousChapterReadError,
     recordDraft,
     getWorkspace,
     openChapter,
     reloadProfile,
     resolveWorkspace,
+    revalidatePreviousChapter,
     saveChapter,
     saveNotes,
     saveProfile,
@@ -41,7 +46,6 @@ import {
     GenerateErrorKind,
     PROMPT_BLOCKS,
     buildPrompt,
-    buildContinuePrompt,
     renderProfileText,
     cancelGeneration,
     expandForDisplay,
@@ -50,7 +54,8 @@ import {
     runAction as runGenerationAction,
 } from './generate.js';
 import { validate } from './validate.js';
-import { autoSaveBible, flushBibleOnClose, mountBible, refreshBibleChapters } from './bible-view.js';
+import { autoSaveBible, flushBibleOnClose, getBibleForm, mountBible, refreshBibleChapters } from './bible-view.js';
+import { bibleRetrievalSignature, snapshotForRetrieval } from './bible-model.js';
 
 const EXTENSION_NAME = 'sillynovel-writing';
 
@@ -691,7 +696,11 @@ async function runAction(panel, { entry, message, run, retry }) {
         // fails. Paint only the rail when no chapter was installed.
         if (!workspace && panel.isConnected && !isChapterNavigationPending()) {
             const liveWorkspace = getWorkspace();
-            if (liveWorkspace) renderNav(panel, liveWorkspace);
+            if (liveWorkspace) {
+                renderNav(panel, liveWorkspace);
+                refreshBibleChapters(panel);
+                renderInspectorStale(panel);
+            }
         }
         // Per element, and only if it is still mounted: a stale response for one
         // chapter must not clear the busy indicator on another, and a re-render
@@ -724,6 +733,12 @@ class FlushAborted extends Error {}
  */
 function flushThenNavigate(panel, navigate) {
     return () => withChapterNavigation(async (token, isCurrent) => {
+        pendingPreflight = null;
+        hidePreflight(panel);
+        if (!building && panel.querySelector('.sillynovel-action-note')?.dataset.state === 'busy') {
+            setActionNote(panel, 'idle', '');
+        }
+        renderActionBar(panel);
         const flushed = await flushBeforeNavigation(panel, isCurrent);
         if (!isCurrent()) return null;
         if (!flushed) {
@@ -894,7 +909,7 @@ function handleEditorChange(panel) {
 
     // Same reasoning, and the same string comparison: a displayed prompt that
     // no longer matches the editor is no longer the prompt the action would send.
-    renderInspectorStale(panel);
+    renderInspectorStale(panel, false);
 
     chapterSaver.handleChange(panel);
 }
@@ -1086,8 +1101,9 @@ let building = false;
  * @param {HTMLElement} panel
  * @param {string} state
  * @param {string} text
+ * @param {() => void} [retry]
  */
-function setActionNote(panel, state, text) {
+function setActionNote(panel, state, text, retry) {
     const note = panel.querySelector('.sillynovel-action-note');
 
     if (!note) {
@@ -1096,6 +1112,15 @@ function setActionNote(panel, state, text) {
 
     note.dataset.state = state;
     note.textContent = text;
+
+    if (retry) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'sillynovel-inline-retry';
+        button.textContent = 'Retry';
+        button.addEventListener('click', retry);
+        note.append(' ', button);
+    }
 }
 
 /**
@@ -1243,6 +1268,11 @@ function renderSuggestion(panel) {
     const block = panel.querySelector('.sillynovel-suggestion');
     const empty = panel.querySelector('.sillynovel-suggestions-empty');
     const body = panel.querySelector('.sillynovel-suggestion-text');
+    const notice = panel.querySelector('.sillynovel-suggestion-notice');
+    if (notice) {
+        notice.textContent = suggestion?.notice ?? '';
+        notice.hidden = !notice.textContent;
+    }
     const originalBlock = panel.querySelector('.sillynovel-suggestion-original-block');
     const original = panel.querySelector('.sillynovel-suggestion-original');
     const proposedLabel = panel.querySelector('.sillynovel-suggestion-proposed-label');
@@ -1508,7 +1538,7 @@ function renderTrimNote(panel, prompt) {
         return;
     }
 
-    if (!prompt?.trimmed) {
+    if (!prompt?.trimmed || prompt.action === 'summarize') {
         note.hidden = true;
         note.textContent = '';
         return;
@@ -1516,9 +1546,14 @@ function renderTrimNote(panel, prompt) {
 
     // ARCHITECTURE.md §5: never silently drop context. Said before the request
     // goes out, so it is on screen even if the generation then fails.
-    note.textContent =
-        `This chapter is longer than the model's context, so it was given the last `
-        + `~${prompt.sentWords} words of ${prompt.totalWords}.`;
+    if (ACTIONS[prompt.action]?.needsSelection) {
+        const around = Math.max(0, prompt.sentWords - prompt.selectionWords);
+        note.textContent = around ? `The prompt includes about ${around} words around the selected passage.`
+            : 'The prompt has no room for prose around the selected passage.';
+    } else {
+        note.textContent = `This chapter is longer than the model's context, so it was given the last `
+            + `~${prompt.sentWords} words of ${prompt.totalWords}.`;
+    }
     note.hidden = false;
 }
 
@@ -1545,9 +1580,13 @@ function showPreflight(panel, prompt, target) {
 
     pendingPreflight = { prompt, target };
 
-    const scope = prompt.trimmed
+    let scope = prompt.trimmed
         ? `the last ~${prompt.sentWords} words of this chapter (of ${prompt.totalWords})`
         : `this chapter, ~${prompt.totalWords} words`;
+    if (ACTIONS[prompt.action]?.needsSelection) {
+        const around = Math.max(0, prompt.sentWords - prompt.selectionWords);
+        scope = around ? `the selected passage and about ${around} surrounding words` : 'the selected passage';
+    }
 
     message.textContent = [
         'This is a large request.',
@@ -1574,6 +1613,34 @@ function showPreflight(panel, prompt, target) {
     renderActionBar(panel);
 }
 
+async function confirmPreflight(panel) {
+    const confirmed = pendingPreflight;
+    if (!confirmed || building) return;
+    const { target, prompt } = confirmed;
+    building = true;
+    pendingPreflight = null;
+    hidePreflight(panel);
+    setActionNote(panel, 'busy', 'Checking prompt sources…');
+    renderActionBar(panel);
+    renderInspectorControls(panel);
+
+    try {
+        const checked = await recheckPromptSources(panel, target);
+        const latest = actionSnapshotChanges(panel, target);
+        if (!checked || !latest) return;
+        const changes = checked.length ? checked : latest;
+        if (changes.length) {
+            actionChangedNote(panel, changes);
+            return;
+        }
+        await runGeneration(panel, prompt, target);
+    } catch (error) {
+        handleActionBuildError(panel, target, error);
+    } finally {
+        releaseActionCheck(panel);
+    }
+}
+
 /**
  * Run one generation and place the result.
  *
@@ -1593,7 +1660,7 @@ async function runGeneration(panel, prompt, target) {
     setSuggestionStatus(panel, null);
     renderSuggestion(panel);
 
-    markInspectionSent(target);
+    markInspectionSent(prompt, target);
     renderInspection(panel);
 
     // ⚠️ Started BEFORE the bar is painted, and awaited after. runAction
@@ -1669,6 +1736,9 @@ async function runGeneration(panel, prompt, target) {
         source: target.source,
         selection: target.selection,
         warnings: check.warnings,
+        notice: prompt.summary?.trimmed
+            ? `Summary of the last ${prompt.summary.sentWords} of ${prompt.summary.totalWords} words — the chapter was too long to send in full.`
+            : '',
     };
 
     deliverSuggestion(panel, nextSuggestion, target.chapterTitle);
@@ -1701,7 +1771,7 @@ function renderGenerationError(panel, error, retry) {
 async function startAction(panel, action, presetSelection = null) {
     const config = ACTIONS[action];
 
-    if (!config) {
+    if (!config || building || pendingPreflight || isChapterNavigationPending()) {
         return;
     }
 
@@ -1731,8 +1801,13 @@ async function startAction(panel, action, presetSelection = null) {
 
     const editor = editorOf(panel);
     const source = editor?.value ?? '';
+    const unavailable = bibleUnavailableMessage();
+    if (unavailable) {
+        setActionNote(panel, 'error', unavailable);
+        renderInspectorStale(panel);
+        return;
+    }
     const profile = readProfileForm(panel);
-    const profileSource = renderProfileText(profile);
     let selection = null;
 
     if (config.needsSelection) {
@@ -1755,15 +1830,8 @@ async function startAction(panel, action, presetSelection = null) {
         selectionAnchors.add(selection);
     }
 
-    const target = {
-        action,
-        chapterId: workspace.chapter.id,
-        chapterTitle: workspace.chapter.title,
-        generation: getWorkspaceGeneration(),
-        source,
-        profileSource,
-        selection,
-    };
+    const inputs = capturePromptInputs(workspace, action, source, profile, selection);
+    const { target } = inputs;
 
     setSuggestionStatus(panel, null);
     setActionNote(panel, 'busy', 'Measuring the prompt…');
@@ -1773,38 +1841,15 @@ async function startAction(panel, action, presetSelection = null) {
     renderInspectorControls(panel);
 
     try {
-        let prompt;
-
-        try {
-            prompt = await buildPrompt(action, {
-                manuscript: source,
-                selection: selection?.text ?? '',
-                profile,
-            });
-        } catch (error) {
-            if (panel.isConnected) {
-                setActionNote(panel, 'error', error?.message ?? 'That did not work.');
-
-                if (isCurrentTarget(target.generation, target.chapterId)) {
-                    // A BUDGET refusal is the moment the Inspector is most
-                    // worth opening, so it gets the arithmetic that failed.
-                    refusalInspection(panel, error, target, source);
-                    renderInspection(panel);
-                }
-            }
-
+        const result = await buildSnapshotPrompt(panel, inputs);
+        const latest = actionSnapshotChanges(panel, target);
+        if (!result?.changes || !latest) return;
+        const changes = result.changes.length ? result.changes : latest;
+        if (changes.length) {
+            actionChangedNote(panel, changes);
             return;
         }
-
-        if (!panel.isConnected || !isCurrentTarget(target.generation, target.chapterId)) {
-            return;
-        }
-
-        if (!actionSnapshotIsCurrent(panel, target)) {
-            setActionNote(panel, 'error', 'The chapter or Writing Profile changed while the prompt was measured. Run the action again.');
-            return;
-        }
-
+        const { prompt } = result;
         captureInspection(prompt, target, source, 'built');
         renderInspection(panel);
 
@@ -1816,29 +1861,139 @@ async function startAction(panel, action, presetSelection = null) {
         }
 
         await runGeneration(panel, prompt, target);
+    } catch (error) {
+        handleActionBuildError(panel, target, error);
     } finally {
-        building = false;
-
-        // Live, not captured: after a close and reopen the captured panel is
-        // detached and the REOPENED one is the one holding a disabled button.
-        const live = document.getElementById('sillynovel-panel');
-
-        if (live) {
-            renderActionBar(live);
-            // Refresh was disabled while `building`; this is what releases it.
-            renderInspectorControls(live);
-        }
+        releaseActionCheck(panel);
     }
 }
 
-/** @param {HTMLElement} panel @param {object} target */
-function actionSnapshotIsCurrent(panel, target) {
-    const editor = editorOf(panel);
+function bibleUnavailableMessage() {
+    return ['unreadable', 'corrupt'].includes(getBibleHalt())
+        ? 'The Story Bible could not be used. Reload or fix the Story Bible and try again.'
+        : null;
+}
 
-    return Boolean(editor)
-        && isCurrentTarget(target.generation, target.chapterId)
-        && editor.value === target.source
-        && renderProfileText(readProfileForm(panel)) === target.profileSource;
+function chapterOrderOf(workspace) {
+    return workspace.project.chapters.map(({ id }) => id);
+}
+
+function capturePromptInputs(workspace, action, source, profile, selection = null) {
+    const bible = snapshotForRetrieval(getBibleForm());
+    const chapterOrder = chapterOrderOf(workspace);
+    const target = {
+        action, source, selection,
+        chapterId: workspace.chapter.id,
+        chapterTitle: workspace.chapter.title,
+        generation: getWorkspaceGeneration(),
+        navigationToken: getChapterNavigationToken(),
+        profileSource: renderProfileText(profile),
+        contextSignature: {
+            bible: bibleRetrievalSignature(bible),
+            order: JSON.stringify(chapterOrder),
+            previousChapterId: null,
+            previousChapterEtag: null,
+        },
+    };
+    return { bible, chapterOrder, profile, target };
+}
+
+function actionTargetIsCurrent(panel, target) {
+    return panel.isConnected && isCurrentTarget(target.generation, target.chapterId)
+        && getChapterNavigationToken() === target.navigationToken && !isChapterNavigationPending();
+}
+
+function changedContextSources(signature) {
+    const changed = [];
+    if (bibleUnavailableMessage() || bibleRetrievalSignature(snapshotForRetrieval(getBibleForm())) !== signature.bible) {
+        changed.push('the Story Bible');
+    }
+    const workspace = getWorkspace();
+    if (workspace && JSON.stringify(chapterOrderOf(workspace)) !== signature.order) {
+        changed.push('the chapter order');
+    }
+    return changed;
+}
+
+// Null means the original target was superseded. An empty array means current.
+function actionSnapshotChanges(panel, target) {
+    if (!actionTargetIsCurrent(panel, target)) return null;
+    const changed = changedContextSources(target.contextSignature);
+    if (editorOf(panel)?.value !== target.source) changed.push('the chapter');
+    if (renderProfileText(readProfileForm(panel)) !== target.profileSource) changed.push('the Writing Profile');
+    return changed;
+}
+
+async function recheckPromptSources(panel, target) {
+    const before = actionSnapshotChanges(panel, target);
+    const signature = target.contextSignature;
+    if (!before || before.length || !signature.previousChapterId) return before;
+    const read = await revalidatePreviousChapter({ ...target, ...signature });
+    const after = actionSnapshotChanges(panel, target);
+    if (!read || !after) return null;
+    const old = inspection?.contextSignature;
+    if (old?.previousChapterId === signature.previousChapterId && old.previousChapterEtag !== read.etag) {
+        invalidateInspectionContext(panel, ['the previous chapter']);
+        renderInspectorStale(panel, false);
+    }
+    if (read.changed) after.push('the previous chapter');
+    return after;
+}
+
+async function buildSnapshotPrompt(panel, { bible, chapterOrder, profile, target }) {
+    const { action, chapterId, source, selection, contextSignature } = target;
+    const retrieved = await loadRetrievalContext({
+        action, chapterId, chapterOrder, bible, selection, texts: { [chapterId]: source },
+    });
+    if (!retrieved) return null;
+    contextSignature.previousChapterId = retrieved.selection.sources.previousChapterId;
+    contextSignature.previousChapterEtag = retrieved.previousChapterEtag;
+    const changes = actionSnapshotChanges(panel, target);
+    if (!changes || changes.length) return { changes };
+    const prompt = await buildPrompt(action, {
+        manuscript: source, profile, selection: selection?.text ?? '',
+        selectionRange: selection, context: retrieved.selection,
+    });
+    return { prompt, changes: await recheckPromptSources(panel, target) };
+}
+
+function actionChangedNote(panel, changes) {
+    setActionNote(panel, 'error', bibleUnavailableMessage()
+        ?? `Prompt sources changed (${changes.join(', ')}). Run the action again.`);
+    renderInspectorStale(panel);
+}
+
+function previousReadFailed(panel, error) {
+    if (inspection?.contextSignature?.previousChapterId === error.chapterId) {
+        invalidateInspectionContext(panel, ['the previous chapter']);
+        renderInspectorStale(panel, false);
+    }
+}
+
+function handleActionBuildError(panel, target, error) {
+    const changes = actionSnapshotChanges(panel, target);
+    if (!changes) return;
+    if (changes.length) {
+        actionChangedNote(panel, changes);
+    } else if (error instanceof PreviousChapterReadError) {
+        previousReadFailed(panel, error);
+        setActionNote(panel, 'error', error.message, () => { void startAction(panel, target.action, target.selection); });
+    } else {
+        setActionNote(panel, 'error', error?.message ?? 'That did not work.');
+        refusalInspection(panel, error, target, target.source);
+        renderInspection(panel);
+    }
+}
+
+function releaseActionCheck(panel) {
+    building = false;
+    const live = document.getElementById('sillynovel-panel');
+    if (!live) return;
+    if (live === panel && live.querySelector('.sillynovel-action-note')?.dataset.state === 'busy') {
+        setActionNote(live, 'idle', '');
+    }
+    renderActionBar(live);
+    renderInspectorControls(live);
 }
 
 /**
@@ -1986,7 +2141,8 @@ function addSuggestionToNotes(panel) {
     }
 
     const existing = notes.value;
-    const payload = (existing.trim() ? '\n\n' : '') + suggestion.text;
+    const text = [suggestion.notice, suggestion.text].filter(Boolean).join('\n\n');
+    const payload = (existing.trim() ? '\n\n' : '') + text;
 
     notes.focus();
     notes.setSelectionRange(existing.length, existing.length);
@@ -2285,6 +2441,7 @@ function captureInspection(prompt, target, source, origin) {
         // What the profile rendered to at capture time — a string, compared
         // as a string, so staleness never re-counts anything.
         profileSource: prompt.profileText ?? '',
+        contextSignature: target.contextSignature,
         chapterId: target.chapterId,
         generation: target.generation,
         messages: expandForDisplay(prompt.messages).map((message, index) => {
@@ -2345,7 +2502,8 @@ function refusalInspection(panel, error, target, source) {
         origin: 'built',
         action: budget?.action ?? target.action ?? 'continue',
         source,
-        profileSource: null,
+        profileSource: target.profileSource,
+        contextSignature: target.contextSignature,
         chapterId: target.chapterId,
         generation: target.generation,
         messages: [],
@@ -2369,82 +2527,66 @@ function refusalInspection(panel, error, target, source) {
     }
 }
 
-/**
- * Flip a capture from "built" to "sent" when its generation goes out.
- *
- * ⚠️ Relabels only. Re-capturing here would re-run substituteParams and
- * re-roll {{roll}}, {{random}} and {{time}}, so the region would show a
- * DIFFERENT sample than the one this generation was actually assembled from.
- *
- * @param {{chapterId: string, generation: number}} target
- */
-function markInspectionSent(target) {
-    if (inspection
-        && inspection.action === target.action
-        && inspection.chapterId === target.chapterId
-        && inspection.generation === target.generation) {
+function markInspectionSent(prompt, target) {
+    // Reuse the existing macro sample if it belongs to the same assembly.
+    if (inspection?.contextSignature === target.contextSignature && !inspection.staleContext) {
         inspection.origin = 'sent';
+    } else {
+        captureInspection(prompt, target, target.source, 'sent');
     }
 }
 
-/**
- * Build the prompt for display. Spends token counts; sends nothing.
- *
- * @param {HTMLElement} panel
- */
+/** Build the prompt for display without making a generation request. */
 async function buildInspection(panel) {
-    if (inspecting) {
-        return;
-    }
-
     const workspace = getWorkspace();
-
-    if (!workspace) {
+    if (!workspace || inspecting || building || isChapterNavigationPending()) return;
+    const unavailable = bibleUnavailableMessage();
+    if (unavailable) {
+        renderInspectorStale(panel);
+        setInspectorStatus(panel, 'error', unavailable);
         return;
     }
-
-    const target = {
-        action: 'continue',
-        chapterId: workspace.chapter.id,
-        // Captured at the trigger, like every other long action in this file.
-        generation: getWorkspaceGeneration(),
-    };
-    // ⚠️ Read ONCE, here, and threaded through. This exact string is both
-    // what the prompt is assembled from and what staleness is compared against
-    // later; reading the editor again after the await would let the two differ.
     const source = editorOf(panel)?.value ?? '';
-
+    const inputs = capturePromptInputs(workspace, 'continue', source, readProfileForm(panel));
+    const { target } = inputs;
+    const retry = () => { void buildInspection(panel); };
+    const changedStatus = (changes) => {
+        setInspectorStatus(panel, 'error', bibleUnavailableMessage()
+            ?? `Prompt sources changed (${changes.join(', ')}). Refresh to rebuild.`, retry);
+    };
     inspecting = true;
     setInspectorStatus(panel, 'busy', 'Measuring…');
     renderInspectorControls(panel);
     renderInspection(panel);
 
     try {
-        const prompt = await buildContinuePrompt(source, { profile: readProfileForm(panel) });
-
-        // Token counting is async and can round-trip to the server, so the
-        // workspace may have moved while it ran. Painting chapter A's prompt
-        // under chapter B's title is the hazard clearSuggestion exists for.
-        if (!panel.isConnected || !isCurrentTarget(target.generation, target.chapterId)) {
+        const result = await buildSnapshotPrompt(panel, inputs);
+        const latest = actionSnapshotChanges(panel, target);
+        if (!result?.changes || !latest) return;
+        const changes = result.changes.length ? result.changes : latest;
+        if (changes.length) {
+            changedStatus(changes);
             return;
         }
-
-        captureInspection(prompt, target, source, 'built');
+        captureInspection(result.prompt, target, source, 'built');
         setInspectorStatus(panel, null);
     } catch (error) {
-        if (!panel.isConnected || !isCurrentTarget(target.generation, target.chapterId)) {
-            return;
+        const changes = actionSnapshotChanges(panel, target);
+        if (!changes) return;
+        if (changes.length) {
+            changedStatus(changes);
+        } else if (error instanceof PreviousChapterReadError) {
+            previousReadFailed(panel, error);
+            setInspectorStatus(panel, 'error', error.message, retry);
+        } else {
+            refusalInspection(panel, error, target, source);
         }
-
-        refusalInspection(panel, error, target, source);
     } finally {
         inspecting = false;
-
-        // Live, not captured: after a close and reopen the captured panel is
-        // detached and the REOPENED one is the one holding a stale control.
         const live = document.getElementById('sillynovel-panel');
-
         if (live) {
+            const status = live.querySelector('.sillynovel-inspector-status');
+            if (live === panel && status?.dataset.state === 'busy') setInspectorStatus(live, null);
             renderInspection(live);
             renderInspectorControls(live);
         }
@@ -2468,41 +2610,45 @@ function renderInspectorControls(panel) {
     }
 }
 
-/** @param {HTMLElement} panel */
-function renderInspectorStale(panel) {
+function invalidateInspectionContext(panel, changes) {
+    if (!inspection || changes.every((change) => inspection.staleContext?.includes(change))) return;
+    const oldRefusal = inspection.refusal?.message;
+    if (oldRefusal && panel.querySelector('.sillynovel-action-note')?.textContent === oldRefusal) {
+        setActionNote(panel, 'idle', '');
+    }
+    inspection.staleContext = [...new Set([...(inspection.staleContext ?? []), ...changes])];
+    inspection.messages = [];
+    inspection.excluded = [];
+    inspection.refusal = null;
+    inspection.figures = null;
+    // Clear the old payload even when the Inspector is collapsed.
+    renderInspectorNote(panel);
+    renderInspectorWire(panel);
+    renderInspectorRefusal(panel);
+    renderInspectorFigures(panel);
+    renderInspectorExcluded(panel);
+    renderInspectorControls(panel);
+}
+
+/** A local comparison only. Editor keystrokes skip the unchanged Bible. */
+function renderInspectorStale(panel, checkContext = true) {
     const stale = panel.querySelector('.sillynovel-inspector-stale');
-
-    if (!stale) {
-        return;
+    if (!stale) return;
+    if (checkContext && inspection) {
+        invalidateInspectionContext(panel, changedContextSources(inspection.contextSignature));
     }
-
     const editor = editorOf(panel);
-
-    // ⚠️ A STRING COMPARISON against the snapshot, never a re-measure. This
-    // runs on every keystroke, and token counting must not run in the typing
-    // path (ARCHITECTURE.md:165-166). Do not "improve" this into a rebuild.
-    const profileUnchanged = inspection?.profileSource === null
-        || renderProfileText(readProfileForm(panel)) === inspection?.profileSource;
-    const chapterChanged = Boolean(inspection && editor) && editor.value !== inspection.source;
-    const profileChanged = Boolean(inspection) && !profileUnchanged;
-
-    stale.hidden = !inspection || !editor || (!chapterChanged && !profileChanged);
-
-    if (stale.hidden) {
+    if (!inspection || !editor) {
+        stale.hidden = true;
         return;
     }
-
-    // Name what moved: blaming the chapter for a profile edit sends the author
-    // looking for a change that is not there.
-    let what = 'The chapter';
-
-    if (chapterChanged && profileChanged) {
-        what = 'The chapter and the Writing Profile';
-    } else if (profileChanged) {
-        what = 'The Writing Profile';
+    const changed = [...(inspection.staleContext ?? [])];
+    if (editor.value !== inspection.source) changed.push('the chapter');
+    if (renderProfileText(readProfileForm(panel)) !== inspection.profileSource) changed.push('the Writing Profile');
+    stale.hidden = changed.length === 0;
+    if (!stale.hidden) {
+        stale.textContent = `Prompt sources changed (${changed.join(', ')}) after this was built. Refresh to rebuild.`;
     }
-
-    stale.textContent = `${what} changed after this was built, so it is no longer the prompt this action would send. Refresh to rebuild.`;
 }
 
 /** @param {HTMLElement} panel */
@@ -2513,7 +2659,7 @@ function renderInspectorNote(panel) {
         return;
     }
 
-    if (!inspection || inspection.refusal) {
+    if (!inspection || inspection.refusal || inspection.staleContext) {
         note.textContent = INSPECTOR_NOTE;
         return;
     }
@@ -2567,9 +2713,12 @@ function renderInspectorFigures(panel) {
         return;
     }
 
-    const manuscript = figures.trimmed && typeof figures.sentWords === 'number'
-        ? `${tokenFigure(figures.manuscriptTokens)} · last ~${figures.sentWords.toLocaleString()} words of ${figures.totalWords.toLocaleString()}`
-        : tokenFigure(figures.manuscriptTokens);
+    let manuscript = tokenFigure(figures.manuscriptTokens);
+    if (figures.trimmed && typeof figures.sentWords === 'number') {
+        manuscript += ACTIONS[figures.action]?.needsSelection
+            ? ` · ~${figures.sentWords.toLocaleString()} words of context centered on the selection`
+            : ` · last ~${figures.sentWords.toLocaleString()} words of ${figures.totalWords.toLocaleString()}`;
+    }
 
     const rows = [
         ['Action', ACTIONS[figures.action]?.label ?? 'not reached — the refusal came first'],
@@ -2692,8 +2841,9 @@ function renderInspection(panel) {
         }
     }
 
-    // Painting into a collapsed body is wasted work; expanding repaints.
-    if (!isInspectorOpen(panel)) {
+    renderInspectorStale(panel);
+    // A discarded capture also clears the collapsed DOM.
+    if (!isInspectorOpen(panel) && inspection !== null) {
         return;
     }
 
@@ -2706,7 +2856,6 @@ function renderInspection(panel) {
     renderInspectorFigures(panel);
     renderInspectorExcluded(panel);
     renderInspectorWire(panel);
-    renderInspectorStale(panel);
 }
 
 /**
@@ -2765,6 +2914,8 @@ function inspectionTranscript() {
 
 /** @param {HTMLElement} panel */
 async function copyInspection(panel) {
+    renderInspectorStale(panel);
+    if (!inspection?.messages.length) return;
     const text = inspectionTranscript();
 
     if (!text) {
@@ -2948,7 +3099,7 @@ function handleProfileChange(panel) {
     renderProfileStatus(panel);
     // The prompt is built from the form, so an edited profile makes a displayed
     // prompt stale exactly as an edited chapter does.
-    renderInspectorStale(panel);
+    renderInspectorStale(panel, false);
 }
 
 /**
@@ -3205,25 +3356,7 @@ function wireEditor(panel) {
         ?.addEventListener('click', () => { cancelGeneration(); });
 
     panel.querySelector('.sillynovel-preflight-confirm')
-        ?.addEventListener('click', () => {
-            const confirmed = pendingPreflight;
-
-            pendingPreflight = null;
-            hidePreflight(panel);
-
-            if (confirmed) {
-                if (actionSnapshotIsCurrent(panel, confirmed.target)) {
-                    void runGeneration(panel, confirmed.prompt, confirmed.target);
-                } else {
-                    setActionNote(
-                        panel,
-                        'error',
-                        'The chapter or Writing Profile changed while confirmation was open. Run the action again.',
-                    );
-                    renderActionBar(panel);
-                }
-            }
-        });
+        ?.addEventListener('click', () => { void confirmPreflight(panel); });
 
     panel.querySelector('.sillynovel-preflight-cancel')
         ?.addEventListener('click', () => {
@@ -3361,7 +3494,9 @@ export async function renderWorkspace(panel) {
         wireInspector(panel);
         wireProfile(panel);
         renderProfileForm(panel);
-        mountBible(panel, { createSaver, copyToClipboard, debounceMs: SAVE_DEBOUNCE_MS });
+        mountBible(panel, {
+            createSaver, copyToClipboard, debounceMs: SAVE_DEBOUNCE_MS, onChange: renderInspectorStale,
+        });
         wireEditor(panel);
         wireNotes(panel);
 

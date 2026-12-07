@@ -14,6 +14,38 @@ A `MODULE_TYPELESS_PACKAGE_JSON` warning on stderr is harmless: it comes from a
 `package.json` with no `"type"` above the repository (in the home directory),
 and Node re-parses the extension's ES modules correctly.
 
+## Checkpoint 6 verification
+
+Run the checkpoint suites on Node 24 at zero model cost.
+
+```bash
+node --test --test-name-pattern='(^| )([A-EG][0-9]+) |Phase 4 framing' tests/phase-4/retrieval.test.js
+node --test tests/phase-4/{bible-model,bible-store,fixtures,prompt,retrieval-read}.test.js
+```
+
+The full glob above still reports six World Info failures (F1–F6) pending
+checkpoint 7 and four intentional Phase 7 skips.
+
+In an authenticated SillyTavern tab, reload the extension and leave the
+workspace closed. Paste `prompt-integration.console.js` into DevTools.
+It uses a fake project with stubbed storage, tokenization and model calls.
+It covers unsaved visibility changes, Inspector text, note reset and Copy
+invalidation, order changes, a held previous-chapter read, a changed saved
+revision, its failure and retry, an aborted chapter navigation dismissing an
+open preflight, an unchanged send, corrupt data, and the summary notice.
+`prompt.test.js` also checks whole-chapter Rewrite/Expand selection versus
+budget trimming, byte-identical empty-Bible Continue, and tokenizer-call
+caching in Node.
+
+For the real cross-tab storage check, open the same disposable project in
+two authenticated tabs. Use a chapter with fewer than 1,500 words and an
+eligible Bible entry. In the first tab, use a tokenizer stub to trigger
+preflight and a generation stub to count requests. While preflight is open,
+save a change to the immediately previous chapter in the second tab. Return
+to the first tab and confirm. Expect a previous-chapter change message and
+zero requests. Run the unchanged [Phase 3 harnesses](../phase-3/README.md) in
+disposable workspace data as described there.
+
 ## Checkpoint 5 verification
 
 ```bash
@@ -97,7 +129,7 @@ verify checkpoint 5. The reporter does not change Node's exit status.
 ## Retiring the stub tests
 
 Checkpoint 4 retired the `selectContext` stub sanity test. Checkpoint 6
-retires the remaining `fitContext` stub sanity test.
+retired the remaining `fitContext` stub sanity test.
 
 The import without globals, typed class and frozen defaults tests stay.
 
@@ -154,7 +186,6 @@ These need storage, the browser or SillyTavern itself:
 | `bible.json` routes: compare-and-swap, server-generated ids, 400s, caps, unknown fields per entry, isolation | 2 — `tests/phase-2/storage.sh` section 10 |
 | Local keys and snapshot reconciliation, including a delete during a save | 3 — `bible-model.test.js`, `bible-editor.console.js` |
 | The context signature and confirm-time invalidation (author-only flipped while confirming) | 6 — browser harness |
-| The empty-Bible prompt byte-identical to Phase 3, refusals included | 6 — browser harness |
-| Tokenizer-call counts against the real tokenizer; the 1.5 s at 200 entries benchmark | 6 |
+| The 1.5 s at 200 entries latency benchmark against the real tokenizer | 6 — browser benchmark |
 | Lorebook reload-and-hash, and a failed reload invalidating a pending confirmation | 7 |
 | Inspector output, credential absence, the copied prompt | 8 |

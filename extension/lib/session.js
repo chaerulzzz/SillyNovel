@@ -532,6 +532,10 @@ export function isChapterNavigationPending() {
     return pendingNavigation !== null;
 }
 
+export function getChapterNavigationToken() {
+    return openToken;
+}
+
 /**
  * Wait for any in-flight save of this chapter before reading it.
  *
@@ -549,7 +553,7 @@ export function isChapterNavigationPending() {
  * @param {string} chapterId
  * @param {() => boolean} isCurrent
  */
-async function readChapterAfterSaves(projectId, chapterId, isCurrent = () => true) {
+async function readChapterAfterSaves(projectId, chapterId, isCurrent = () => true, options) {
     while (isCurrent() && saveInFlight.has(chapterId)) {
         try {
             await saveInFlight.get(chapterId);
@@ -557,7 +561,7 @@ async function readChapterAfterSaves(projectId, chapterId, isCurrent = () => tru
             // The read establishes the server revision even if a PUT failed.
         }
     }
-    return isCurrent() ? api.getChapter(projectId, chapterId) : null;
+    return isCurrent() ? api.getChapter(projectId, chapterId, options) : null;
 }
 
 export class PreviousChapterReadError extends Error {
@@ -566,6 +570,34 @@ export class PreviousChapterReadError extends Error {
         this.name = 'PreviousChapterReadError';
         this.chapterId = chapterId;
     }
+}
+
+async function readPreviousChapter(projectId, previousId, isCurrent) {
+    try {
+        const loaded = await readChapterAfterSaves(projectId, previousId, isCurrent, { cache: 'no-store' });
+        if (!isCurrent()) return null;
+        if (loaded.id !== previousId || typeof loaded.content !== 'string') {
+            throw new Error('The server did not return the requested chapter text.');
+        }
+        return loaded;
+    } catch (error) {
+        if (!isCurrent()) return null;
+        throw new PreviousChapterReadError(previousId, error);
+    }
+}
+
+/** Re-read a participating chapter. Null means the action was superseded. */
+export async function revalidatePreviousChapter({
+    generation, chapterId, navigationToken, previousChapterId, previousChapterEtag,
+}) {
+    const isCurrent = () => navigationToken === openToken && !isChapterNavigationPending()
+        && isCurrentTarget(generation, chapterId);
+    if (!isCurrent()) return null;
+    if (!previousChapterId) return { etag: null, changed: false };
+
+    const previous = await readPreviousChapter(current.project.id, previousChapterId, isCurrent);
+    if (!previous || !isCurrent()) return null;
+    return { etag: previous.etag, changed: previous.etag !== previousChapterEtag };
 }
 
 /**
@@ -590,18 +622,8 @@ export async function loadRetrievalContext(input) {
     // validate live edits separately before using this snapshot in a prompt.
     const snapshot = structuredClone(currentInput);
 
-    let loaded;
-    try {
-        loaded = await readChapterAfterSaves(workspace.project.id, previousId, isCurrent);
-        if (!isCurrent()) return null;
-        if (loaded.id !== previousId || typeof loaded.content !== 'string') {
-            throw new Error('The server did not return the requested chapter text.');
-        }
-    } catch (error) {
-        if (!isCurrent()) return null;
-        throw new PreviousChapterReadError(previousId, error);
-    }
-    if (!isCurrent()) return null;
+    const loaded = await readPreviousChapter(workspace.project.id, previousId, isCurrent);
+    if (!loaded || !isCurrent()) return null;
 
     snapshot.texts[previousId] = loaded.content;
     selection = selectContext(snapshot);

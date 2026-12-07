@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-    getWorkspace, isChapterNavigationPending, loadRetrievalContext, openChapter,
-    PreviousChapterReadError, resetWorkspace, resolveWorkspace, saveChapter, withChapterNavigation,
+    getChapterNavigationToken, getWorkspace, getWorkspaceGeneration, isChapterNavigationPending,
+    loadRetrievalContext, openChapter, PreviousChapterReadError, resetWorkspace, resolveWorkspace,
+    revalidatePreviousChapter, saveChapter, withChapterNavigation,
 } from '../../extension/lib/session.js';
 import { CH, E, bible, makeEntry } from './fixtures/load.js';
 
@@ -27,9 +28,9 @@ async function mount(t, open = active) {
         getRequestHeaders: () => ({}),
         saveSettingsDebounced() {},
     };
-    t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    t.mock.method(globalThis, 'fetch', async (url, { method, cache }) => {
         const path = url.replace('/api/plugins/sillynovel', '');
-        calls.push({ path, method });
+        calls.push({ path, method, ...(cache ? { cache } : {}) });
         const overridden = intercept?.(path, method);
         if (overridden !== undefined) return overridden;
 
@@ -96,8 +97,56 @@ test('retrieval reads the predecessor once only when it can contribute', async (
     const result = await loadRetrievalContext(input());
     assert.ok(result.selection.tiers.cast.includes(E.Mara));
     assert.equal(result.previousChapterEtag, earlierRevision);
-    assert.deepEqual(calls, [{ path: chapterPath(previous), method: 'GET' }]);
+    assert.deepEqual(calls, [{ path: chapterPath(previous), method: 'GET', cache: 'no-store' }]);
     assert.equal(getWorkspace().chapter.id, active);
+});
+
+function requestTarget(previousChapterId, previousChapterEtag) {
+    return {
+        generation: getWorkspaceGeneration(),
+        navigationToken: getChapterNavigationToken(),
+        chapterId: active,
+        previousChapterId,
+        previousChapterEtag,
+    };
+}
+
+test('empty Bible does not fetch a previous chapter at build or confirm', async (t) => {
+    const { calls } = await mount(t);
+    const { selection, previousChapterEtag } = await loadRetrievalContext(input({ entries: [] }));
+    assert.equal(selection.empty, true);
+    const current = await revalidatePreviousChapter(requestTarget(selection.sources.previousChapterId, previousChapterEtag));
+    assert.deepEqual(current, { etag: null, changed: false });
+    assert.deepEqual(calls, []);
+});
+
+test('confirmation detects a newly saved predecessor revision on a fresh GET', async (t) => {
+    const server = await mount(t);
+    const { selection, previousChapterEtag } = await loadRetrievalContext(input());
+    const fresh = requestTarget(selection.sources.previousChapterId, previousChapterEtag);
+    assert.deepEqual(await revalidatePreviousChapter(fresh), { etag: earlierRevision, changed: false });
+    server.intercept((path) => path === chapterPath(previous)
+        ? Response.json({ id: previous, content: 'Changed in a separate session.', etag: savedRevision }) : undefined);
+    assert.deepEqual(await revalidatePreviousChapter(fresh), { etag: savedRevision, changed: true });
+    assert.deepEqual(server.calls.map(({ cache }) => cache), ['no-store', 'no-store', 'no-store']);
+});
+
+test('a failed confirmation read is retryable, and navigation supersedes an in-flight confirmation', async (t) => {
+    const server = await mount(t);
+    const target = requestTarget(previous, earlierRevision);
+    server.intercept((path) => path === chapterPath(previous)
+        ? Response.json({ error: 'try again' }, { status: 503 }) : undefined);
+    await assert.rejects(revalidatePreviousChapter(target), (error) =>
+        error instanceof PreviousChapterReadError && error.chapterId === previous && /try again/.test(error.message));
+    const read = deferred();
+    server.intercept((path) => path === chapterPath(previous) ? read.promise : undefined);
+    const confirming = revalidatePreviousChapter(target);
+    server.intercept(undefined);
+    await openChapter(previous);
+    await openChapter(active);
+    read.resolve(Response.json({ id: previous, content: 'Mara waited.', etag: earlierRevision }));
+    assert.equal(await confirming, null);
+    assert.equal(await revalidatePreviousChapter({ ...target, previousChapterId: null }), null);
 });
 
 test('a loaded empty predecessor ends the read with no contributing revision', async (t) => {
@@ -108,7 +157,7 @@ test('a loaded empty predecessor ends the read with no contributing revision', a
     assert.equal(result.selection.sources.previousChapterId, null);
     assert.equal(result.selection.needsText, null);
     assert.equal(result.previousChapterEtag, null);
-    assert.deepEqual(server.calls, [{ path: chapterPath(previous), method: 'GET' }]);
+    assert.deepEqual(server.calls, [{ path: chapterPath(previous), method: 'GET', cache: 'no-store' }]);
 });
 
 test('a failed required read is retryable and successful retry reads again', async (t) => {
@@ -147,7 +196,7 @@ test('a predecessor read waits for its save and uses the captured inputs', async
     assert.equal(result.previousChapterEtag, savedRevision);
     assert.ok(result.selection.tiers.cast.includes(E.Tomas));
     assert.ok(!result.selection.tiers.cast.includes(E.Rose));
-    assert.deepEqual(server.calls, [{ path: chapterPath(previous), method: 'GET' }]);
+    assert.deepEqual(server.calls, [{ path: chapterPath(previous), method: 'GET', cache: 'no-store' }]);
 });
 
 test('the chapter read barrier waits for a successor PUT registered while waiting', async (t) => {

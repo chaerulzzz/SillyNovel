@@ -219,15 +219,6 @@ describe('the stub error contract (retrieval.js)', () => {
         assert.equal(error.code, 'SILLYNOVEL_NOT_IMPLEMENTED');
     });
 
-    // ⚠️ RETIRE these two as each function lands, or the sanity suite will fail
-    // the moment the real code works: selectContext at checkpoint 4, fitContext
-    // at checkpoint 6. They belong to the stub period only; the class and
-    // defaults tests above and below stay.
-    test('fitContext rejects with it while a stub — retire at checkpoint 6', async () => {
-        const { fitContext, NotImplementedError } = await import('../../extension/lib/retrieval.js');
-        await assert.rejects(fitContext({}), NotImplementedError);
-    });
-
     test('tunable defaults live in one frozen place', async () => {
         const { RETRIEVAL_DEFAULTS, ENTRY_TYPES } = await import('../../extension/lib/retrieval.js');
         assert.ok(Object.isFrozen(RETRIEVAL_DEFAULTS));

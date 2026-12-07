@@ -557,6 +557,29 @@ describe('G. budgeting (§5.2)', () => {
     });
 });
 
+describe('Phase 4 framing at budget boundaries', () => {
+    test('a prose allowance equal to the anchor cost omits the manuscript', async () => {
+        const result = await fitContext({
+            contextTokens: 2, reserveTokens: 0, marginTokens: 0, fixed: [], proseOverhead: 1,
+            prose: { text: 'left SELECTION right', anchor: { start: 5, end: 14 }, action: 'rewrite' },
+            selection: selection({ empty: true }), renderEntry, countTokens: fakeCountTokens,
+        });
+        assert.equal(result.ok, true);
+        assert.deepEqual(result.prose, { start: 5, end: 5, tokens: 0 });
+    });
+
+    test('a rejected story entry leaves the header for the first entry that fits', async () => {
+        const result = await fitContext({
+            contextTokens: 29, reserveTokens: 0, marginTokens: 0, fixed: [],
+            prose: prose(4), selection: selection({ direct: [view(1, 10), view(2, 7), view(3, 1)] }),
+            renderEntry: (entry, first) => (first ? 'story header ' : 'separator ') + entry.description,
+            countTokens: fakeCountTokens,
+        });
+        assert.equal(result.optionalCapTokens, 10);
+        assert.deepEqual(result.included.map(({ id, tokens }) => [id, tokens]), [[ID(2), 9]]);
+    });
+});
+
 describe('Phase 7 continuity — kept in the corpus, not asserted until Phase 7', () => {
     const reason = 'phase 7: temporal continuity — a flat Bible plus a one-way reveal gate cannot decide which facts are superseded';
 

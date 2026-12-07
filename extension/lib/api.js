@@ -100,9 +100,10 @@ async function readBody(response) {
  * @param {string} path relative to PLUGIN_BASE
  * @param {object} [body]
  * @param {object} [extraHeaders] merged over the CSRF/content-type defaults
+ * @param {RequestCache} [cache]
  * @returns {Promise<any>} the parsed JSON body
  */
-async function request(method, path, body, extraHeaders) {
+async function request(method, path, body, extraHeaders, cache) {
     // Outside the try: a missing helper is a contract failure, not a network one.
     const headers = { ...requestHeaders(), ...extraHeaders };
 
@@ -113,6 +114,7 @@ async function request(method, path, body, extraHeaders) {
             method,
             headers,
             body: body === undefined ? undefined : JSON.stringify(body),
+            ...(cache ? { cache } : {}),
         });
     } catch (error) {
         throw new ApiError(ApiErrorKind.NETWORK, 'Could not reach SillyTavern.', { cause: error });
@@ -223,8 +225,8 @@ export async function createChapter(projectId, title) {
 }
 
 /** @returns {Promise<{id: string, content: string, etag: string}>} */
-export async function getChapter(projectId, chapterId) {
-    const payload = await request('GET', `/projects/${projectId}/chapters/${chapterId}`);
+export async function getChapter(projectId, chapterId, { cache } = {}) {
+    const payload = await request('GET', `/projects/${projectId}/chapters/${chapterId}`, undefined, undefined, cache);
     return { ...payload, etag: requireEtag(payload, 'a chapter') };
 }
 

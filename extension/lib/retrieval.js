@@ -277,7 +277,6 @@ export function selectContext({ action, chapterId, chapterOrder, texts, selectio
         }
     }
     const excluded = [...hidden].map(([id, reason]) => ({ id, reason }));
-    excluded.sort((left, right) => compareText(left.id, right.id));
 
     const windowWords = settings.windowWords ?? RETRIEVAL_DEFAULTS.windowWords;
     const currentWindow = windowBefore(text, offset, windowWords);
@@ -352,6 +351,12 @@ export function selectContext({ action, chapterId, chapterOrder, texts, selectio
         }
         views[id] = { id, type, name, aliases: [...aliases], description, knowledgeNote, relationships: visibleRelationships };
     }
+    if (!needsText) {
+        for (const id of eligible.keys()) {
+            if (!Object.hasOwn(views, id)) excluded.push({ id, reason: 'no-match' });
+        }
+    }
+    excluded.sort((left, right) => compareText(left.id, right.id));
     droppedRelationships.sort((left, right) => compareText(left.from, right.from)
         || compareText(left.targetId, right.targetId));
 
@@ -369,15 +374,90 @@ export function selectContext({ action, chapterId, chapterOrder, texts, selectio
     };
 }
 
+/** Render only the fields of a visibility-filtered EntryView. */
+export function renderEntry({ type, name, aliases, description, knowledgeNote, relationships }) {
+    const lines = [name + ' (' + type + ')'];
+    if (aliases.length) lines.push('Aliases: ' + aliases.join(', '));
+    if (description) lines.push(description);
+    if (knowledgeNote) lines.push('Knowledge note: ' + knowledgeNote);
+    for (const { label, targetName } of relationships) {
+        lines.push('Relationship to ' + targetName + ': ' + label);
+    }
+    return lines.join('\n');
+}
+
+/** Editor offsets are UTF-16 offsets. Keep a clipped surrogate pair whole. */
+function codePointBoundary(text, offset, direction) {
+    return offset > 0 && text.codePointAt(offset - 1) > 0xffff ? offset + direction : offset;
+}
+
+function proseRanges({ text, anchor, action }) {
+    if (action === 'summarize') {
+        // Summary notices describe a suffix made of complete words.
+        const starts = Array.from(text.matchAll(/\S+/g), (word) => word.index);
+        return {
+            size: starts.length,
+            anchorSize: 0,
+            emptyAt: text.length,
+            range: (size) => ({
+                start: size === starts.length ? 0 : starts[starts.length - size],
+                end: text.length,
+            }),
+        };
+    }
+
+    const around = action === 'rewrite' || action === 'expand';
+    const { start, end } = around ? anchor : { start: text.length, end: text.length };
+    const after = text.length - end;
+    return {
+        size: start + after,
+        anchorSize: end - start,
+        emptyAt: start,
+        range(size) {
+            const before = Math.min(start, Math.max(Math.floor(size * 0.75), size - after));
+            return {
+                start: codePointBoundary(text, start - before, 1),
+                end: codePointBoundary(text, end + size - before, -1),
+            };
+        },
+    };
+}
+
+// Every accepted span has been measured. A tokenizer can vary near a cut,
+// so retain a measured fit even when the bounded search skips neighbours.
+async function fitProse(text, ranges, allowance, countTokens, fullTokens, anchorTokens) {
+    const empty = { start: ranges.emptyAt, end: ranges.emptyAt, tokens: 0 };
+    if (allowance <= anchorTokens || !ranges.size) return empty;
+    if (fullTokens <= allowance) return { start: 0, end: text.length, tokens: fullTokens };
+
+    let best = empty;
+    let lower = 1;
+    let upper = ranges.size - 1;
+    while (lower <= upper) {
+        const size = Math.floor((lower + upper) / 2);
+        const span = ranges.range(size);
+        const candidate = text.slice(span.start, span.end);
+        const tokens = await countTokens(candidate);
+        if (tokens <= allowance) {
+            if (span.end - span.start > ranges.anchorSize && candidate.trim()) best = { ...span, tokens };
+            lower = size + 1;
+        } else {
+            upper = size - 1;
+        }
+    }
+    return best;
+}
+
 /**
  * Fit the selected context into the request's token budget (ARCHITECTURE.md §5.2).
  *
  * Input:
  * - `contextTokens`, `reserveTokens`, `marginTokens`.
- * - `fixed`: `[{label, text}]` — the never-dropped blocks.
+ * - `fixed`: `[{label, text, tokens?}]` — the never-dropped blocks.
+ * - `proseOverhead`: the counted manuscript header, charged only when prose is included.
  * - `prose`: `{text, anchor: {start, end}, action}`.
  * - `selection`: the output of selectContext.
- * - `renderEntry`: `(view) => string` — the text an entry contributes.
+ * - `renderEntry`: `(view, firstStory) => string` — the entry and its framing.
  * - `countTokens`: `async (text) => number`.
  * - `settings`: overrides of RETRIEVAL_DEFAULTS.
  *
@@ -412,6 +492,78 @@ export function selectContext({ action, chapterId, chapterOrder, texts, selectio
  * @param {object} input
  * @returns {Promise<object>}
  */
-export async function fitContext(input) {
-    throw new NotImplementedError('fitContext');
+export async function fitContext({
+    contextTokens, reserveTokens, marginTokens, fixed, prose, selection,
+    renderEntry, countTokens, proseOverhead = 0, settings = {},
+}) {
+    if (selection.empty && prose.action === 'continue') return { ok: true, path: 'phase3' };
+
+    let remaining = contextTokens - reserveTokens - marginTokens;
+    for (const block of fixed) remaining -= block.tokens ?? await countTokens(block.text);
+    const refusal = (kind, entryIds = []) => ({
+        ok: false, path: 'phase4',
+        refusal: { kind, entryIds, names: entryIds.map((id) => selection.views[id].name) },
+    });
+    if (remaining < 0) return refusal('fixed');
+
+    const ranges = proseRanges(prose);
+    const fullTokens = ranges.size && prose.text ? await countTokens(prose.text) : 0;
+    const anchorTokens = ranges.size && ranges.anchorSize
+        ? await countTokens(prose.text.slice(prose.anchor.start, prose.anchor.end)) : 0;
+    const spanCanFit = ranges.size > 0 && remaining > anchorTokens + proseOverhead;
+    const proseMinTokens = settings.proseMinTokens ?? RETRIEVAL_DEFAULTS.proseMinTokens;
+    const minimum = spanCanFit && fullTokens > 0
+        ? Math.min(proseMinTokens + proseOverhead, remaining, fullTokens + proseOverhead) : 0;
+    const included = [];
+    const excluded = selection.excluded.map(({ id, reason }) => ({ id, tier: null, reason }));
+    let hasStory = false;
+
+    async function countEntry(tier, id, lore) {
+        const entryText = tier === 'lore' ? lore.content : renderEntry(selection.views[id], !hasStory);
+        return { id, tier, reason: tier, tokens: await countTokens(entryText) };
+    }
+
+    function include(entry) {
+        included.push(entry);
+        if (entry.tier !== 'lore') hasStory = true;
+    }
+
+    for (const tier of ['pinned', 'cast']) {
+        for (const id of selection.tiers[tier]) {
+            const entry = await countEntry(tier, id);
+            remaining -= entry.tokens;
+            if (remaining < minimum) {
+                return refusal('protected', [...selection.tiers.pinned, ...selection.tiers.cast]);
+            }
+            include(entry);
+        }
+    }
+
+    const target = Math.max(anchorTokens + 1, settings.proseTargetTokens ?? RETRIEVAL_DEFAULTS.proseTargetTokens);
+    const preferred = await fitProse(prose.text, ranges, Math.min(target, remaining - proseOverhead),
+        countTokens, fullTokens, anchorTokens);
+    const preferredCost = preferred.start < preferred.end ? preferred.tokens + proseOverhead : 0;
+    const share = settings.optionalShare ?? RETRIEVAL_DEFAULTS.optionalShare;
+    const optionalCapTokens = Math.floor((remaining - preferredCost) * share);
+    let optionalTokens = 0;
+
+    for (const tier of ['direct', 'lore', 'related']) {
+        for (const item of selection.tiers[tier]) {
+            const id = tier === 'lore' ? item.book + '#' + item.uid : item;
+            const entry = await countEntry(tier, id, item);
+            if (optionalTokens + entry.tokens <= optionalCapTokens) {
+                include(entry);
+                optionalTokens += entry.tokens;
+            } else {
+                excluded.push({ id, tier, reason: 'optional-cap' });
+            }
+        }
+    }
+
+    return {
+        ok: true, path: 'phase4', refusal: null,
+        prose: await fitProse(prose.text, ranges, remaining - optionalTokens - proseOverhead,
+            countTokens, fullTokens, anchorTokens),
+        included, excluded, optionalTokens, optionalCapTokens,
+    };
 }

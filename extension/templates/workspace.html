@@ -97,6 +97,7 @@
                 </div>
                 <div class="sillynovel-suggestion-proposed-block">
                     <h6 class="sillynovel-suggestion-proposed-label" hidden>Proposed</h6>
+                    <p class="sillynovel-suggestion-notice" hidden></p>
                     <div class="sillynovel-suggestion-text"></div>
                 </div>
                 <div class="sillynovel-suggestion-actions"></div>
@@ -128,7 +129,7 @@
         <section class="sillynovel-bible" aria-label="Story Bible">
             <button type="button" class="sillynovel-bible-toggle" aria-expanded="false">Story Bible</button>
             <div class="sillynovel-bible-body" hidden>
-                <p class="sillynovel-bible-note-text">What exists in this world. Stored with the project on the server. Nothing here reaches the AI yet. Hiding an entry keeps it out of prompts, but it cannot remove what you wrote yourself: a secret in the chapter text, or in a visible lorebook entry, is still sent.</p>
+                <p class="sillynovel-bible-note-text">The Story Bible is stored with your project. Writing prompts can include visible entries. Secrets in the chapter text can still reach the AI.</p>
                 <div class="sillynovel-bible-toolbar">
                     <button type="button" class="sillynovel-bible-add">New entry</button>
                     <button type="button" class="sillynovel-bible-copy" hidden>Copy my edits</button>
@@ -145,7 +146,7 @@
                         <label class="sillynovel-bible-label">Type<select class="sillynovel-bible-type"></select></label>
                         <label class="sillynovel-bible-label sillynovel-bible-label-wide">Nicknames, separated by commas<input type="text" class="sillynovel-bible-aliases" spellcheck="false"></label>
                         <label class="sillynovel-bible-label sillynovel-bible-label-wide">Description<textarea class="sillynovel-bible-description" rows="4"></textarea></label>
-                        <label class="sillynovel-bible-check"><input type="checkbox" class="sillynovel-bible-pinned"> Pinned: always sent</label>
+                        <label class="sillynovel-bible-check"><input type="checkbox" class="sillynovel-bible-pinned"> Pinned when visible</label>
                         <label class="sillynovel-bible-check"><input type="checkbox" class="sillynovel-bible-hidden"> Hidden from the AI: author only</label>
                         <label class="sillynovel-bible-label sillynovel-bible-label-wide">Reveal<select class="sillynovel-bible-reveal"></select></label>
                         <p class="sillynovel-bible-hint">Available starting in the following chapter. This follows the order of chapters in the book, not story time.</p>

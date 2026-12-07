@@ -5,8 +5,7 @@
  * the same per-document saver as the chapter and the notes. Plain on purpose;
  * Phase 5's UI pass redesigns it with the rest of the workspace.
  *
- * It paints bible-model.js, which holds every rule that can be tested without a
- * browser. Nothing here reaches a prompt yet: that is checkpoint 6.
+ * It paints bible-model.js, which holds the form and prompt projection rules.
  *
  * The Bible is PROJECT-scoped. A chapter switch never repaints this form and
  * never waits on it, so it is not one of view.js's chapter-navigation SAVERS.
@@ -85,6 +84,13 @@ let reloadArmed = false;
 /** Handed in by view.js with the saver factory. */
 let copyText = null;
 
+/** Notifies the workspace when live retrieval inputs or Bible availability change. */
+let onBibleChange = null;
+
+export function getBibleForm() {
+    return form;
+}
+
 /** The latest Reload started. A newer one, or a new mount, makes an older one obsolete. */
 let reloadRequest = 0;
 
@@ -104,6 +110,9 @@ function setStatus(panel, state, text) {
     }
 
     renderRecovery(panel);
+    if (panel.isConnected && getBibleHalt() === 'corrupt') {
+        onBibleChange?.(panel);
+    }
 }
 
 /** The ways out of a halt: Reload for all three, and Copy where there is work to keep. @param {HTMLElement} panel */
@@ -398,6 +407,8 @@ function handleChange(panel) {
     if (!saver.renderHalt(panel)) {
         saver.handleChange(panel);
     }
+
+    onBibleChange?.(panel);
 }
 
 /** @param {HTMLElement} panel */
@@ -488,6 +499,7 @@ async function reloadNow(panel) {
         form = createForm(loaded.data);
         selectedKey = form.entries.find((entry) => entry.id === keptId)?.key ?? null;
         renderAll(panel);
+        onBibleChange?.(panel);
     } catch (error) {
         if (stillCurrent()) {
             setReloadLocked(panel, false);
@@ -567,9 +579,9 @@ function wireFields(panel) {
  * flushBibleOnClose.
  *
  * @param {HTMLElement} panel
- * @param {{createSaver: Function, copyToClipboard: Function, debounceMs: number}} options
+ * @param {{createSaver: Function, copyToClipboard: Function, debounceMs: number, onChange?: Function}} options
  */
-export function mountBible(panel, { createSaver, copyToClipboard, debounceMs }) {
+export function mountBible(panel, { createSaver, copyToClipboard, debounceMs, onChange }) {
     const saved = getBible();
 
     form = saved?.data ? createForm(saved.data) : createForm({ entries: [], lorebooks: [] });
@@ -578,6 +590,7 @@ export function mountBible(panel, { createSaver, copyToClipboard, debounceMs }) 
     reloadRequest += 1;
     reloadingForm = null;
     copyText = copyToClipboard;
+    onBibleChange = onChange;
 
     saver = createSaver({
         name: 'story bible',
