@@ -56,6 +56,7 @@ import {
 import { validate } from './validate.js';
 import { autoSaveBible, flushBibleOnClose, getBibleForm, mountBible, refreshBibleChapters } from './bible-view.js';
 import { bibleRetrievalSignature, snapshotForRetrieval } from './bible-model.js';
+import { loadAttachedLore } from './worldinfo.js';
 
 const EXTENSION_NAME = 'sillynovel-writing';
 
@@ -858,7 +859,7 @@ function renderWorkspaceContent(panel, workspace) {
     // open says so once, when its chapter is next shown.
     if (suggestion && suggestion.chapterId === arrivedWhileClosed) {
         arrivedWhileClosed = null;
-        setActionNote(panel, 'idle', 'This finished while the panel was closed.');
+        setLoreActionNote(panel, suggestion.loreWarning, 'This finished while the panel was closed.');
     }
 
     renderActionBar(panel);
@@ -1437,7 +1438,7 @@ function deliverSuggestion(origin, next, chapterTitle) {
         appendSuggestion(live, next);
 
         if (live !== origin) {
-            setActionNote(live, 'idle', 'This finished while the panel was closed.');
+            setLoreActionNote(live, next.loreWarning, 'This finished while the panel was closed.');
         }
 
         return;
@@ -1566,8 +1567,9 @@ function renderTrimNote(panel, prompt) {
  * @param {HTMLElement} panel
  * @param {object} prompt
  * @param {object} target
+ * @param {object} inputs
  */
-function showPreflight(panel, prompt, target) {
+function showPreflight(panel, prompt, target, inputs) {
     const preflight = panel.querySelector('.sillynovel-preflight');
     const message = panel.querySelector('.sillynovel-preflight-message');
 
@@ -1578,7 +1580,7 @@ function showPreflight(panel, prompt, target) {
         return;
     }
 
-    pendingPreflight = { prompt, target };
+    pendingPreflight = { prompt, target, inputs };
 
     let scope = prompt.trimmed
         ? `the last ~${prompt.sentWords} words of this chapter (of ${prompt.totalWords})`
@@ -1609,14 +1611,27 @@ function showPreflight(panel, prompt, target) {
     ].join('\n');
 
     preflight.hidden = false;
-    setActionNote(panel, 'idle', '');
+    setLoreActionNote(panel, loreWarning(target.loreFailures));
     renderActionBar(panel);
+}
+
+async function showMeasuredPrompt(panel, { prompt, target }, inputs) {
+    captureInspection(prompt, target, target.source, 'built');
+    renderInspection(panel);
+    renderTrimNote(panel, prompt);
+
+    if (needsPreflight(prompt)) {
+        showPreflight(panel, prompt, target, inputs);
+        return;
+    }
+
+    await runGeneration(panel, prompt, target);
 }
 
 async function confirmPreflight(panel) {
     const confirmed = pendingPreflight;
     if (!confirmed || building) return;
-    const { target, prompt } = confirmed;
+    const { target, prompt, inputs } = confirmed;
     building = true;
     pendingPreflight = null;
     hidePreflight(panel);
@@ -1628,11 +1643,25 @@ async function confirmPreflight(panel) {
         const checked = await recheckPromptSources(panel, target);
         const latest = actionSnapshotChanges(panel, target);
         if (!checked || !latest) return;
-        const changes = checked.length ? checked : latest;
+        const changes = checked.changes.length ? checked.changes : latest;
         if (changes.length) {
             actionChangedNote(panel, changes);
             return;
         }
+
+        if (checked.fallback) {
+            const rebuilt = await buildSnapshotPrompt(panel, inputs, checked.fallback, target.contextSignature);
+            const current = actionSnapshotChanges(panel, target);
+            if (!rebuilt?.changes || !current) return;
+            const after = rebuilt.changes.length ? rebuilt.changes : current;
+            if (after.length) {
+                actionChangedNote(panel, after);
+                return;
+            }
+            await showMeasuredPrompt(panel, rebuilt, inputs);
+            return;
+        }
+
         await runGeneration(panel, prompt, target);
     } catch (error) {
         handleActionBuildError(panel, target, error);
@@ -1660,6 +1689,7 @@ async function runGeneration(panel, prompt, target) {
     setSuggestionStatus(panel, null);
     renderSuggestion(panel);
 
+    const warning = loreWarning(target.loreFailures);
     markInspectionSent(prompt, target);
     renderInspection(panel);
 
@@ -1713,7 +1743,7 @@ async function runGeneration(panel, prompt, target) {
             renderActionBar(live);
 
             if (!getActiveGeneration()) {
-                setActionNote(live, 'idle', '');
+                setLoreActionNote(live, getWorkspace()?.chapter.id === target.chapterId ? warning : '');
             }
         }
     }
@@ -1736,6 +1766,7 @@ async function runGeneration(panel, prompt, target) {
         source: target.source,
         selection: target.selection,
         warnings: check.warnings,
+        loreWarning: warning,
         notice: prompt.summary?.trimmed
             ? `Summary of the last ${prompt.summary.sentWords} of ${prompt.summary.totalWords} words — the chapter was too long to send in full.`
             : '',
@@ -1849,18 +1880,7 @@ async function startAction(panel, action, presetSelection = null) {
             actionChangedNote(panel, changes);
             return;
         }
-        const { prompt } = result;
-        captureInspection(prompt, target, source, 'built');
-        renderInspection(panel);
-
-        renderTrimNote(panel, prompt);
-
-        if (needsPreflight(prompt)) {
-            showPreflight(panel, prompt, target);
-            return;
-        }
-
-        await runGeneration(panel, prompt, target);
+        await showMeasuredPrompt(panel, result, inputs);
     } catch (error) {
         handleActionBuildError(panel, target, error);
     } finally {
@@ -1893,6 +1913,7 @@ function capturePromptInputs(workspace, action, source, profile, selection = nul
             order: JSON.stringify(chapterOrder),
             previousChapterId: null,
             previousChapterEtag: null,
+            lore: {},
         },
     };
     return { bible, chapterOrder, profile, target };
@@ -1924,37 +1945,121 @@ function actionSnapshotChanges(panel, target) {
     return changed;
 }
 
-async function recheckPromptSources(panel, target) {
-    const before = actionSnapshotChanges(panel, target);
-    const signature = target.contextSignature;
-    if (!before || before.length || !signature.previousChapterId) return before;
-    const read = await revalidatePreviousChapter({ ...target, ...signature });
-    const after = actionSnapshotChanges(panel, target);
-    if (!read || !after) return null;
+const EMPTY_LORE = { books: [], failures: [] };
+
+function loreSignature({ books, failures }) {
+    return Object.fromEntries([
+        ...books.map(({ name, hash }) => [name, hash]),
+        ...failures.map(({ name }) => [name, 'failed']),
+    ]);
+}
+
+function loreWarning(failures = []) {
+    if (!failures.length) return '';
+    const labels = { missing: 'missing', http: 'could not be read', malformed: 'invalid data' };
+    const names = failures.map(({ name, reason }) => `“${name}” (${labels[reason]})`).join(', ');
+    return `Excluded lorebooks from this request (${names}).`;
+}
+
+function setLoreActionNote(panel, warning, message = '') {
+    setActionNote(panel, warning ? 'warning' : 'idle', [message, warning].filter(Boolean).join(' '));
+}
+
+function observePreviousRevision(panel, chapterId, etag) {
     const old = inspection?.contextSignature;
-    if (old?.previousChapterId === signature.previousChapterId && old.previousChapterEtag !== read.etag) {
+    if (chapterId && old?.previousChapterId === chapterId && old.previousChapterEtag !== etag) {
         invalidateInspectionContext(panel, ['the previous chapter']);
         renderInspectorStale(panel, false);
     }
-    if (read.changed) after.push('the previous chapter');
-    return after;
 }
 
-async function buildSnapshotPrompt(panel, { bible, chapterOrder, profile, target }) {
-    const { action, chapterId, source, selection, contextSignature } = target;
-    const retrieved = await loadRetrievalContext({
-        action, chapterId, chapterOrder, bible, selection, texts: { [chapterId]: source },
-    });
-    if (!retrieved) return null;
-    contextSignature.previousChapterId = retrieved.selection.sources.previousChapterId;
-    contextSignature.previousChapterEtag = retrieved.previousChapterEtag;
+function loreSourceChanges(signature, { books, failures }) {
+    const changed = books.filter(({ name, hash }) => Object.hasOwn(signature, name) && signature[name] !== hash)
+        .map(({ name }) => `lorebook “${name}”`);
+    const newlyFailed = failures.filter(({ name }) => Object.hasOwn(signature, name) && signature[name] !== 'failed')
+        .map(({ name }) => `lorebook “${name}” could not be reloaded`);
+    return { changed, newlyFailed };
+}
+
+function observeLoreReload(panel, lore) {
+    const previous = inspection?.contextSignature?.lore;
+    if (!previous) return;
+    const { changed, newlyFailed } = loreSourceChanges(previous, lore);
+    if (changed.length || newlyFailed.length) {
+        invalidateInspectionContext(panel, [...changed, ...newlyFailed]);
+        renderInspectorStale(panel, false);
+    }
+}
+
+async function recheckPromptSources(panel, target) {
+    const before = actionSnapshotChanges(panel, target);
+    if (!before) return null;
+    const signature = target.contextSignature;
+    const names = Object.keys(signature.lore);
+    if (before.length || (!signature.previousChapterId && !names.length)) {
+        return { changes: before, fallback: null };
+    }
+
+    const [read, lore] = await Promise.all([
+        signature.previousChapterId ? revalidatePreviousChapter({ ...target, ...signature }) : null,
+        names.length ? loadAttachedLore(names) : EMPTY_LORE,
+    ]);
     const changes = actionSnapshotChanges(panel, target);
-    if (!changes || changes.length) return { changes };
-    const prompt = await buildPrompt(action, {
-        manuscript: source, profile, selection: selection?.text ?? '',
-        selectionRange: selection, context: retrieved.selection,
-    });
-    return { prompt, changes: await recheckPromptSources(panel, target) };
+    if (!changes || (signature.previousChapterId && !read)) return null;
+    if (read) observePreviousRevision(panel, signature.previousChapterId, read.etag);
+    observeLoreReload(panel, lore);
+    if (read?.changed) changes.push('the previous chapter');
+    const { changed, newlyFailed } = loreSourceChanges(signature.lore, lore);
+    changes.push(...changed);
+    if (changes.length) changes.push(...newlyFailed);
+    const fallback = !changes.length && newlyFailed.length ? lore : null;
+    return { changes, fallback };
+}
+
+async function buildSnapshotPrompt(panel, inputs, loadedLore = null, expectedPrevious = null) {
+    const { bible, chapterOrder, profile, target: initial } = inputs;
+    const { action, chapterId, source, selection } = initial;
+    if (!loadedLore) loadedLore = bible.lorebooks.length ? await loadAttachedLore(bible.lorebooks) : EMPTY_LORE;
+
+    while (true) {
+        const before = actionSnapshotChanges(panel, initial);
+        if (!before || before.length) return { changes: before };
+        observeLoreReload(panel, loadedLore);
+        const retrieved = await loadRetrievalContext({
+            action, chapterId, chapterOrder, bible, selection, texts: { [chapterId]: source }, lore: loadedLore.books,
+        });
+        if (!retrieved) return null;
+        const changes = actionSnapshotChanges(panel, initial);
+        if (!changes || changes.length) return { changes };
+
+        const contextSignature = {
+            ...initial.contextSignature,
+            previousChapterId: retrieved.selection.sources.previousChapterId,
+            previousChapterEtag: retrieved.previousChapterEtag,
+            lore: loreSignature(loadedLore),
+        };
+        const target = { ...initial, contextSignature, loreFailures: loadedLore.failures };
+        const { previousChapterId, previousChapterEtag } = contextSignature;
+        observePreviousRevision(panel, previousChapterId, previousChapterEtag);
+        // Dropping lore can remove the only reason to read the previous chapter.
+        if (expectedPrevious && previousChapterId
+            && (previousChapterId !== expectedPrevious.previousChapterId
+                || previousChapterEtag !== expectedPrevious.previousChapterEtag)) {
+            return { changes: ['the previous chapter'] };
+        }
+
+        const prompt = await buildPrompt(action, {
+            manuscript: source, profile, selection: selection?.text ?? '',
+            selectionRange: selection, context: retrieved.selection,
+        });
+        const checked = await recheckPromptSources(panel, target);
+        if (!checked?.fallback) return { prompt, target, changes: checked?.changes ?? null };
+
+        // Each rebuild excludes at least one additional book. A recovered book
+        // changes the signature and requires a fresh action.
+        loadedLore = checked.fallback;
+        expectedPrevious = contextSignature;
+    }
 }
 
 function actionChangedNote(panel, changes) {
@@ -2275,19 +2380,10 @@ const INSPECTOR_NOTE = 'This is the prompt SillyNovel assembles, with macros exp
     + 'formatting after this point. Building it costs no model request. Block order is a tunable; '
     + 'the labels are not.';
 
-/**
- * The two ways the figures could be misread, said plainly.
- *
- * Framing is counted as one joined string (generate.js), so per-block figures
- * for the instruction and the contract do not exist and must not be implied.
- * And every count is taken BEFORE substituteParams runs, so the text on screen
- * can be visibly longer than the number beside it claims.
- */
-const COUNT_CAVEAT = 'Framing is the instruction, the contract and the [MANUSCRIPT] header line '
-    + 'counted as one joined string, so those have no per-block figures; the Writing Profile, '
-    + 'selection and manuscript are counted on their own and shown beside their blocks. All counts are '
-    + 'taken before macros expand — SillyTavern expands them after we count, and the safety '
-    + 'margin is what covers the difference, along with the chat envelope no per-block count sees.';
+/** The displayed counts precede prompt macros and the provider's chat envelope. */
+const COUNT_CAVEAT = 'Framing covers the writing instruction, output contract and any manuscript header. '
+    + 'The other blocks show their measured token counts beside the text. The safety margin allows for '
+    + 'macro expansion and the provider’s chat envelope.';
 
 const RESERVE_SOURCE_LABEL = {
     provider: 'from your API settings',
@@ -2442,6 +2538,7 @@ function captureInspection(prompt, target, source, origin) {
         // as a string, so staleness never re-counts anything.
         profileSource: prompt.profileText ?? '',
         contextSignature: target.contextSignature,
+        loreWarning: loreWarning(target.loreFailures),
         chapterId: target.chapterId,
         generation: target.generation,
         messages: expandForDisplay(prompt.messages).map((message, index) => {
@@ -2568,7 +2665,7 @@ async function buildInspection(panel) {
             changedStatus(changes);
             return;
         }
-        captureInspection(result.prompt, target, source, 'built');
+        captureInspection(result.prompt, result.target, source, 'built');
         setInspectorStatus(panel, null);
     } catch (error) {
         const changes = actionSnapshotChanges(panel, target);
@@ -2669,6 +2766,7 @@ function renderInspectorNote(panel) {
     note.textContent = `${INSPECTOR_NOTE} ${inspection.origin === 'sent'
         ? `This is the prompt that was assembled and sent for the last ${label}.`
         : 'Built from the editor. Nothing was sent.'}`;
+    if (inspection.loreWarning) note.textContent += ` ${inspection.loreWarning}`;
 }
 
 /** @param {HTMLElement} panel */

@@ -14,6 +14,34 @@ A `MODULE_TYPELESS_PACKAGE_JSON` warning on stderr is harmless: it comes from a
 `package.json` with no `"type"` above the repository (in the home directory),
 and Node re-parses the extension's ES modules correctly.
 
+## Checkpoint 7 verification
+
+On Node 24, run `node --test tests/phase-4/*.test.js`. The World Info
+fixtures F1–F7 now cover activation. Four Phase 7 cases remain skipped.
+The new tests also exercise empty keys, regex exclusion, cross-chapter
+secondary logic, hashing, attachment limits, and lore framing.
+
+In an authenticated SillyTavern tab, reload the extension, keep the
+workspace closed, and paste `worldinfo.console.js` into DevTools. It
+stubs tokenization, generation and SillyNovel storage. The default
+sequence simulates an independent author edit and read failures. It
+checks measured prompt invalidation, re-asking for consent, warning
+persistence, and the native World Info selection control.
+
+For the actual two-tab check, prepare a disposable World Info book named
+`SillyNovel-Checkpoint-7` in SillyTavern's editor. Give an enabled entry
+the plain key `campanileseven` and the content `SN-C7-LIVE-ORIGINAL`.
+Reload the first tab so the native name list contains the book. Open the
+entry for editing in a second authenticated tab. Run the harness in the
+first tab. At its explicit prompt, change and save the entry in the
+second tab, then use the first tab's test button. Expect a changed-source
+note and zero additional generation requests. The harness leaves the
+disposable lorebook for the author to restore or remove.
+
+Re-run `prompt-integration.console.js` and the unchanged Phase 3 harnesses
+under their usual zero-cost setup. Reload the browser to pick up this
+extension-only checkpoint.
+
 ## Checkpoint 6 verification
 
 Run the checkpoint suites on Node 24 at zero model cost.
@@ -23,8 +51,8 @@ node --test --test-name-pattern='(^| )([A-EG][0-9]+) |Phase 4 framing' tests/pha
 node --test tests/phase-4/{bible-model,bible-store,fixtures,prompt,retrieval-read}.test.js
 ```
 
-The full glob above still reports six World Info failures (F1–F6) pending
-checkpoint 7 and four intentional Phase 7 skips.
+At checkpoint 6, the full suite still had six pending World Info failures
+(F1–F6) and four intentional Phase 7 skips.
 
 In an authenticated SillyTavern tab, reload the extension and leave the
 workspace closed. Paste `prompt-integration.console.js` into DevTools.
@@ -187,5 +215,5 @@ These need storage, the browser or SillyTavern itself:
 | Local keys and snapshot reconciliation, including a delete during a save | 3 — `bible-model.test.js`, `bible-editor.console.js` |
 | The context signature and confirm-time invalidation (author-only flipped while confirming) | 6 — browser harness |
 | The 1.5 s at 200 entries latency benchmark against the real tokenizer | 6 — browser benchmark |
-| Lorebook reload-and-hash, and a failed reload invalidating a pending confirmation | 7 |
+| Live two-tab lorebook reload and confirmation invalidation | 7 — authenticated browser harness |
 | Inspector output, credential absence, the copied prompt | 8 |

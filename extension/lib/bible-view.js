@@ -27,7 +27,9 @@ import {
 } from './session.js';
 import {
     ENTRY_TYPES,
+    MAX_LOREBOOKS,
     addEntry,
+    canAttachLorebook,
     createForm,
     formToText,
     hasBlankSavedName,
@@ -38,9 +40,11 @@ import {
     removeEntry,
     serializeForm,
     serializeSaved,
+    setLorebookAttached,
     sharedCharacterAliases,
     takeSnapshot,
 } from './bible-model.js';
+import { listLorebooks } from './worldinfo.js';
 
 const CONFLICT_MESSAGE = 'The Story Bible was changed somewhere else since you opened it, so your edits were not '
     + 'saved. Copy anything you want to keep, then press Reload Story Bible — reloading replaces what is here.';
@@ -388,6 +392,63 @@ function renderUnsavedHint(panel) {
     }
 }
 
+function renderLorebooks(panel) {
+    const options = select(panel, 'lorebook-options');
+    const status = select(panel, 'lorebook-status');
+    if (!options || !status) return;
+
+    const available = new Set(listLorebooks());
+    const names = [...new Set([...available, ...form.lorebooks])].sort((a, b) => a.localeCompare(b));
+    const focused = options.contains(document.activeElement) ? document.activeElement.value : null;
+    let restoreFocus;
+
+    options.replaceChildren(...names.map((name) => {
+        const label = document.createElement('label');
+        label.className = 'sillynovel-bible-check';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = name;
+        checkbox.checked = form.lorebooks.includes(name);
+        checkbox.disabled = !checkbox.checked && !canAttachLorebook(form, name);
+        checkbox.onchange = () => {
+            if (setLorebookAttached(form, name, checkbox.checked)) handleChange(panel);
+            // Updated in place, not rebuilt: removing the focused checkbox fires
+            // the region's focusout, which saves at once instead of debouncing.
+            syncLorebooks(panel);
+        };
+        label.append(checkbox, available.has(name) ? name : name + ' (missing)');
+        if (name === focused) restoreFocus = checkbox;
+        return label;
+    }));
+
+    if (restoreFocus) restoreFocus.focus({ preventScroll: true });
+    else if (focused !== null) select(panel, 'lorebooks')?.querySelector('summary')?.focus({ preventScroll: true });
+
+    syncLorebooks(panel);
+}
+
+/**
+ * Bring the listed checkboxes and the status line in line with the form,
+ * without replacing any element. A detached missing book keeps its row until
+ * the list is next rendered.
+ *
+ * @param {HTMLElement} panel
+ */
+function syncLorebooks(panel) {
+    const options = select(panel, 'lorebook-options');
+    const status = select(panel, 'lorebook-status');
+    if (!options || !status) return;
+
+    const checkboxes = options.querySelectorAll('input[type="checkbox"]');
+    for (const checkbox of checkboxes) {
+        checkbox.checked = form.lorebooks.includes(checkbox.value);
+        checkbox.disabled = !checkbox.checked && !canAttachLorebook(form, checkbox.value);
+    }
+
+    status.textContent = checkboxes.length === 0 ? 'No lorebooks are available.' : '';
+    if (form.lorebooks.length >= MAX_LOREBOOKS) status.textContent = 'This project has the maximum of 50 lorebooks.';
+}
+
 /**
  * The consequences of any edit.
  *
@@ -415,10 +476,15 @@ function handleChange(panel) {
 function renderAll(panel) {
     const unreadable = getBibleHalt() === 'unreadable';
     const columns = select(panel, 'columns');
+    const lorebooks = select(panel, 'lorebooks');
     const add = select(panel, 'add');
 
     if (columns) {
         columns.hidden = unreadable;
+    }
+    if (lorebooks) {
+        lorebooks.hidden = unreadable;
+        if (!unreadable && lorebooks.open) renderLorebooks(panel);
     }
     if (add) {
         add.disabled = unreadable;
@@ -448,6 +514,9 @@ function setReloadLocked(panel, locked) {
     if (columns) {
         columns.inert = locked;
     }
+    const lorebooks = select(panel, 'lorebooks');
+    if (lorebooks) lorebooks.inert = locked;
+
     for (const part of ['add', 'reload']) {
         const control = select(panel, part);
 
@@ -633,6 +702,11 @@ export function mountBible(panel, { createSaver, copyToClipboard, debounceMs, on
             }
         });
     }
+
+    const lorebooks = select(panel, 'lorebooks');
+    lorebooks?.addEventListener('toggle', () => {
+        if (lorebooks.open && !lorebooks.hidden) renderLorebooks(panel);
+    });
 
     const type = select(panel, 'type');
 

@@ -8,8 +8,8 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
     addEntry, bibleRetrievalSignature, buildPayload, createForm, formToText, hasBlankSavedName, isSaveable, parseAliases,
-    pendingEntries, reconcile, relationshipTargets, removeEntry, serializeForm, serializeSaved, sharedCharacterAliases,
-    snapshotForRetrieval, takeSnapshot,
+    pendingEntries, reconcile, relationshipTargets, removeEntry, serializeForm, serializeSaved, setLorebookAttached,
+    sharedCharacterAliases, snapshotForRetrieval, takeSnapshot,
 } from '../../extension/lib/bible-model.js';
 
 const ID = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -75,6 +75,39 @@ describe('the live Bible used by retrieval', () => {
         const original = sign();
         [form.entries[1].id, form.entries[2].id] = [ID(3), ID(2)];
         assert.notEqual(sign(), original);
+    });
+});
+
+describe('project lorebook attachments', () => {
+    test('attach and detach change the saved payload and retrieval signature', () => {
+        const form = emptyForm();
+        const signature = bibleRetrievalSignature(snapshotForRetrieval(form));
+        assert.equal(setLorebookAttached(form, 'Harbour', true), true);
+        assert.equal(setLorebookAttached(form, 'Harbour', true), false);
+        assert.deepEqual(buildPayload(form).lorebooks, ['Harbour']);
+        assert.notEqual(bibleRetrievalSignature(snapshotForRetrieval(form)), signature);
+        assert.match(formToText(form), /Lorebooks:\nHarbour/);
+        assert.equal(setLorebookAttached(form, 'Harbour', false), true);
+        assert.equal(bibleRetrievalSignature(snapshotForRetrieval(form)), signature);
+    });
+
+    test('a stored name missing in SillyTavern can still be detached', () => {
+        const form = createForm({ entries: [], lorebooks: ['Gone'] });
+        assert.equal(setLorebookAttached(form, 'Gone', false), true);
+        assert.deepEqual(form.lorebooks, []);
+    });
+
+    test('matches the server UTF-8 byte and count caps', () => {
+        const form = emptyForm();
+        assert.equal(setLorebookAttached(form, ' ', true), false);
+        assert.equal(setLorebookAttached(form, 'é'.repeat(101), true), false);
+        assert.equal(setLorebookAttached(form, 'é'.repeat(100), true), true);
+        for (let index = 1; index < 50; index += 1) {
+            assert.equal(setLorebookAttached(form, 'Book ' + index, true), true);
+        }
+        assert.equal(setLorebookAttached(form, 'Book 50', true), false);
+        assert.equal(setLorebookAttached(form, 'Book 1', false), true);
+        assert.equal(setLorebookAttached(form, 'Book 50', true), true);
     });
 });
 

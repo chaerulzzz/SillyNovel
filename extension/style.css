@@ -1088,7 +1088,8 @@ body.sillynovel-panel-open.sillynovel-panel-maximized #character_popup {
     overflow-wrap: anywhere;
 }
 
-.sillynovel-action-note[data-state="error"] {
+.sillynovel-action-note[data-state="error"],
+.sillynovel-action-note[data-state="warning"] {
     opacity: 1;
     color: var(--SmartThemeQuoteColor, inherit);
 }

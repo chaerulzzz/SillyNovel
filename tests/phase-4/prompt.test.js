@@ -225,3 +225,72 @@ test('story token counts are reused on a warm build and refreshed for another to
     await buildPrompt('continue', { manuscript, context });
     assert.equal(countStory(), 2);
 });
+
+const loreBlock = (prompt) => prompt.blocks.find(({ label }) => label === 'LORE');
+const loreMessage = (prompt) => prompt.messages.find(({ content }) => content.startsWith('[LORE]\n'));
+
+function loreContext(manuscript, { entries = [], books = [], attached = books.map(({ name }) => name) } = {}) {
+    return selectContext({
+        action: 'continue', chapterId: CH.ch01, chapterOrder: [CH.ch01], texts: { [CH.ch01]: manuscript },
+        bible: { entries, lorebooks: attached }, lore: books,
+    });
+}
+
+function loreBook(entries) {
+    return { name: 'Fixture Lore', entries: Object.fromEntries(entries.map((entry, uid) => [uid, { uid, ...entry }])) };
+}
+
+test('LORE is a content-only system message after story state, with counted separators', async (t) => {
+    stubHost(t, { model: 'lore-characters', count: (text) => text.length });
+    const manuscript = 'The beacon is lit.';
+    const context = loreContext(manuscript, {
+        entries: [
+            makeEntry({ id: 'pinned-story', name: 'Pinned Story', pinned: true }),
+            makeEntry({ id: 'hidden-story', name: 'Private Alias', aiVisible: false, pinned: true, description: 'A matched lore fact.' }),
+        ],
+        books: [loreBook([
+            { constant: true, comment: 'Excluded metadata', content: 'A constant lore fact.' },
+            { key: ['beacon'], comment: 'Another hidden comment', content: 'A matched lore fact.' },
+        ])],
+    });
+    const prompt = await buildPrompt('continue', { manuscript, context });
+    assert.equal(prompt.messages.indexOf(loreMessage(prompt)), prompt.messages.indexOf(story(prompt)) + 1);
+    assert.doesNotMatch(story(prompt).content, /Private Alias|A matched lore fact/);
+    assert.deepEqual(loreMessage(prompt), { role: 'system', content: '[LORE]\nA constant lore fact.\n\nA matched lore fact.' });
+    assert.equal(loreBlock(prompt).tokens, loreMessage(prompt).content.length);
+    assert.equal(prompt.inputTokens, prompt.messages.reduce((sum, { content }) => sum + content.length, 0));
+});
+
+test('direct story matches take the optional cap before lore', async (t) => {
+    stubHost(t, { model: 'lore-cap', size: 1024 });
+    const manuscript = 'The beacon is lit.';
+    const context = loreContext(manuscript, {
+        entries: [makeEntry({ id: 'direct-beacon', name: 'beacon', type: 'object', description: filler(40) })],
+        books: [loreBook([{ constant: true, content: filler(45, 'lore') }])],
+    });
+    const prompt = await buildPrompt('continue', { manuscript, context });
+    assert.ok(story(prompt));
+    assert.equal(loreMessage(prompt), undefined);
+    assert.deepEqual(prompt.retrieval.included.map(({ id, tier }) => [id, tier]), [['direct-beacon', 'direct']]);
+    assert.deepEqual(prompt.retrieval.excluded, [{ id: 'Fixture Lore#0', tier: 'lore', reason: 'optional-cap' }]);
+    assert.ok(prompt.retrieval.optionalTokens <= prompt.retrieval.optionalCapTokens);
+    assert.equal(loreBlock(prompt).reason, 'all activated lore exceeded the optional cap');
+});
+
+test('the LORE block distinguishes absent, failed and inactive attachments', async (t) => {
+    stubHost(t, { model: 'lore-reasons' });
+    const manuscript = 'Dark sea.';
+    const cases = [
+        [{}, 'no lorebooks attached'],
+        [{ attached: ['Missing'] }, 'every attached lorebook failed to load'],
+        [{ books: [loreBook([{ key: ['lighthouse'], content: 'A fact.' }])] }, 'no lore activated'],
+    ];
+    for (const [options, reason] of cases) {
+        const context = loreContext(manuscript, options);
+        const prompt = await buildPrompt('continue', { manuscript, context });
+        assert.equal(loreMessage(prompt), undefined, reason);
+        assert.equal(loreBlock(prompt).reason, reason);
+        assert.equal(loreBlock(prompt).tokens, 0, reason);
+        assert.equal(prompt.retrieval?.path, reason === 'no lorebooks attached' ? undefined : 'phase4', reason);
+    }
+});

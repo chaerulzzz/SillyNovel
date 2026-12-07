@@ -13,6 +13,30 @@
 /** The fixed entry types, in the order the editor offers them. */
 export const ENTRY_TYPES = Object.freeze(['character', 'location', 'object', 'faction', 'rule']);
 
+export const MAX_LOREBOOKS = 50;
+const MAX_LOREBOOK_NAME_BYTES = 200;
+const lorebookEncoder = new TextEncoder();
+
+/** The same attachment limits as the Story Bible save endpoint. */
+export function canAttachLorebook(form, name) {
+    return typeof name === 'string' && !form.lorebooks.includes(name) && form.lorebooks.length < MAX_LOREBOOKS
+        && name.trim() !== '' && lorebookEncoder.encode(name).length <= MAX_LOREBOOK_NAME_BYTES;
+}
+
+/** Change only the project's attachment names. Existing missing names can be removed. */
+export function setLorebookAttached(form, name, attached) {
+    if (attached) {
+        if (!canAttachLorebook(form, name)) return false;
+        form.lorebooks.push(name);
+        return true;
+    }
+
+    const index = form.lorebooks.indexOf(name);
+    if (index < 0) return false;
+    form.lorebooks.splice(index, 1);
+    return true;
+}
+
 let lastKey = 0;
 const nextKey = () => {
     lastKey += 1;
@@ -325,7 +349,7 @@ export function relationshipTargets(form, key) {
 export function formToText(form, chapterTitles = {}) {
     const nameOf = (id) => form.entries.find((entry) => entry.id === id)?.name ?? id;
 
-    return form.entries.map((entry) => {
+    const entries = form.entries.map((entry) => {
         const lines = [`${entry.name.trim() === '' ? '(unnamed)' : entry.name} [${entry.type}]`];
 
         if (entry.aliases.length > 0) {
@@ -356,6 +380,9 @@ export function formToText(form, chapterTitles = {}) {
 
         return lines.join('\n');
     }).join('\n\n');
+
+    const attachments = form.lorebooks.length ? 'Lorebooks:\n' + form.lorebooks.join('\n') : '';
+    return [attachments, entries].filter(Boolean).join('\n\n');
 }
 
 /**

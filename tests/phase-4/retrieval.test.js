@@ -8,7 +8,7 @@
  */
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { selectContext, fitContext } from '../../extension/lib/retrieval.js';
+import { selectContext, fitContext, isRegexLoreKey } from '../../extension/lib/retrieval.js';
 import { ACTIONS } from '../../extension/lib/generate.js';
 import {
     CH, E, F, bible, facts, lorebook, words, fakeCountTokens, filler, clone, makeEntry,
@@ -400,6 +400,123 @@ describe('F. World Info scanning (read-only)', () => {
     });
 });
 
+describe('World Info scan boundaries and defaults', () => {
+    const book = (name, entries) => ({ name, entries: Object.fromEntries(entries.map((entry) => [entry.uid, {
+        key: [], keysecondary: [], comment: '', content: 'lore fact', ...entry,
+    }])) });
+    const oneBook = (text, entries) => selectContext(syntheticInput({ text, entries: [], lore: [book('Test', entries)] }));
+
+    test('stock matching is case-insensitive substring, with per-entry and ST word-boundary overrides', () => {
+        const result = oneBook('oversalt marketing, éMaraé.', [
+            { uid: 0, key: ['SALT'] },
+            { uid: 1, key: ['SALT'], caseSensitive: true },
+            { uid: 2, key: ['Mara'], matchWholeWords: true },
+            { uid: 3, key: ['market'], matchWholeWords: true },
+            { uid: 4, key: ['salt market'], matchWholeWords: true },
+            { uid: 5, key: ['salt'], caseSensitive: null, matchWholeWords: null },
+        ]);
+        assert.deepEqual(new Set(loreUids(result)), new Set([0, 2, 4, 5]));
+    });
+
+    test('empty keys, blank content and regex keys cannot activate lore', () => {
+        const entries = [
+            { uid: 0, key: ['lighthouse'], keysecondary: ['missing'], selective: false },
+            { uid: 1, key: ['', '  '] },
+            { uid: 2, key: ['unmatched', ''] },
+            { uid: 3, key: ['lighthouse'], content: ' \n ' },
+            { uid: 4, key: ['lighthouse'], unsupportedRegex: true },
+        ];
+        for (const selectiveLogic of [0, 1, 2, 3]) {
+            entries.push(
+                { uid: 10 + selectiveLogic, key: ['lighthouse', '/light.*/i'], selectiveLogic, constant: true },
+                { uid: 20 + selectiveLogic, key: ['lighthouse'], keysecondary: ['/absent/'], selectiveLogic, selective: true },
+            );
+        }
+        const result = oneBook('The lighthouse stood dark.', entries);
+        assert.deepEqual(loreUids(result), [0]);
+        assert.deepEqual(result.tiers.lore[0].matchedKeys, ['lighthouse']);
+        assert.equal(reasonFor(result, 'Test#1'), 'no-match');
+        assert.equal(reasonFor(result, 'Test#2'), 'no-match');
+        assert.equal(reasonFor(result, 'Test#3'), 'empty-content');
+        for (const uid of [4, 10, 11, 12, 13, 20, 21, 22, 23]) {
+            assert.equal(reasonFor(result, 'Test#' + uid), 'unsupported-regex');
+        }
+    });
+
+    test('lore ties use comment, book name and numeric uid independent of input order', () => {
+        const books = [
+            book('Zulu', [{ uid: 0, key: ['lamp'] }, { uid: 1, key: ['lamp'], comment: 'later' }]),
+            book('Alpha', [10, 2, 0].map((uid) => ({ uid, key: ['lamp'] }))),
+        ];
+        const order = (lore) => selectContext(syntheticInput({ text: 'Lamp', entries: [], lore }))
+            .tiers.lore.map(({ book, uid }) => book + '#' + uid);
+        const expected = ['Alpha#0', 'Alpha#2', 'Alpha#10', 'Zulu#0', 'Zulu#1'];
+        assert.deepEqual(order(books), expected);
+        assert.deepEqual(order([...books].reverse()), expected);
+    });
+
+    test('secondary hits combine across chapters while a primary phrase stays within a chapter', () => {
+        const lore = book('Test', [
+            { uid: 0, key: ['tower'] },
+            { uid: 1, key: ['lighthouse'], keysecondary: ['storm'], selective: true, selectiveLogic: 2 },
+            { uid: 2, key: ['silver gate'] },
+            { uid: 3, key: ['lighthouse'], keysecondary: ['storm', 'gate'], selective: true, selectiveLogic: 3 },
+        ]);
+        const input = corpusInput({ chapter: 'ch09', entries: [], settings: { windowWords: 6 } });
+        input.lore = [lore];
+        input.bible.lorebooks = [lore.name];
+        input.texts[CH.ch08] = 'storm tower silver';
+        input.texts[CH.ch09] = 'gate opens lighthouse';
+        const result = selectContext(input);
+        assert.equal(result.sources.previousChapterId, CH.ch08);
+        assert.deepEqual(loreUids(result), [3, 0]);
+        assert.deepEqual(result.tiers.lore[0].matchedKeys, ['lighthouse', 'storm', 'gate']);
+        assert.equal(reasonFor(result, 'Test#1'), 'secondary-logic');
+        assert.equal(reasonFor(result, 'Test#2'), 'no-match');
+    });
+
+    test('failed books and loaded books with only disabled entries skip the predecessor', () => {
+        const input = corpusInput({ chapter: 'ch09', entries: [], settings: { windowWords: 1500 } });
+        delete input.texts[CH.ch08];
+        input.bible.lorebooks = ['Test'];
+        const failed = selectContext(input);
+        assert.deepEqual(failed.lore, { attached: 1, loaded: 0 });
+        assert.equal(failed.needsText, null);
+        assert.equal(failed.empty, false);
+
+        input.lore = [book('Test', [{ uid: 0, disable: true, constant: true }])];
+        const disabled = selectContext(input);
+        assert.deepEqual(disabled.lore, { attached: 1, loaded: 1 });
+        assert.equal(disabled.needsText, null);
+        assert.deepEqual(loreUids(disabled), []);
+        assert.equal(reasonFor(disabled, 'Test#0'), 'disabled');
+    });
+
+    test('only what SillyTavern parses as a regex is one; slash paths stay literal keys', () => {
+        for (const key of ['/usr/bin', '/r/nosleep', '/usr/bin/', '//', '/a/bin', '/[/']) {
+            assert.equal(isRegexLoreKey(key), false, key);
+        }
+        for (const key of ['/light.*/i', '/absent/', '/a\\/b/', ' /storm/gi ']) {
+            assert.equal(isRegexLoreKey(key), true, key);
+        }
+        const result = oneBook('He typed /usr/bin into the terminal.', [{ uid: 0, key: ['/usr/bin'] }]);
+        assert.deepEqual(loreUids(result), [0]);
+        assert.deepEqual(result.tiers.lore[0].matchedKeys, ['/usr/bin']);
+    });
+
+    test('a whole-word key never matches at a Rewrite cutoff inside a longer word', () => {
+        const entries = [{ uid: 0, key: ['Salt'], matchWholeWords: true }];
+        const rewrite = (text, end) => selectContext(syntheticInput({
+            text, entries: [], action: 'rewrite', selection: { start: 0, end }, lore: [book('Test', entries)],
+        }));
+        const midWord = rewrite('The Saltmarket was crowded.', 'The Salt'.length);
+        assert.deepEqual(loreUids(midWord), []);
+        assert.equal(reasonFor(midWord, 'Test#0'), 'no-match');
+        assert.deepEqual(loreUids(rewrite('The Salt market was crowded.', 'The Salt'.length)), [0]);
+        assert.deepEqual(loreUids(rewrite('The Salt', 'The Salt'.length)), [0]);
+    });
+});
+
 // --- G. budgeting (R3 / ARCHITECTURE.md §5.2) ----------------------------
 
 /** A hand-built selectContext result, so budget cases are exact. */
@@ -558,6 +675,22 @@ describe('G. budgeting (§5.2)', () => {
 });
 
 describe('Phase 4 framing at budget boundaries', () => {
+    test('lore charges one header and later separators inside the optional cap', async () => {
+        const lore = ['long entry cannot fit', 'a', 'b', 'c'].map((content, uid) => ({ book: 'Test', uid, content }));
+        const result = await fitContext({
+            contextTokens: 33, reserveTokens: 0, marginTokens: 0, fixed: [],
+            prose: { text: 'abc', action: 'continue' }, selection: selection({ lore }), renderEntry,
+            renderLore: ({ content }, first) => (first ? '[LORE]\n' : '\n\n') + content,
+            countTokens: async (text) => text.length,
+        });
+        assert.equal(result.optionalCapTokens, 12);
+        assert.equal(result.optionalTokens, 11);
+        assert.deepEqual(result.included.map(({ id, tokens }) => [id, tokens]), [['Test#1', 8], ['Test#2', 3]]);
+        assert.deepEqual(result.excluded.map(({ id, reason }) => [id, reason]), [
+            ['Test#0', 'optional-cap'], ['Test#3', 'optional-cap'],
+        ]);
+    });
+
     test('a prose allowance equal to the anchor cost omits the manuscript', async () => {
         const result = await fitContext({
             contextTokens: 2, reserveTokens: 0, marginTokens: 0, fixed: [], proseOverhead: 1,

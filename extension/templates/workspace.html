@@ -129,7 +129,7 @@
         <section class="sillynovel-bible" aria-label="Story Bible">
             <button type="button" class="sillynovel-bible-toggle" aria-expanded="false">Story Bible</button>
             <div class="sillynovel-bible-body" hidden>
-                <p class="sillynovel-bible-note-text">The Story Bible is stored with your project. Writing prompts can include visible entries. Secrets in the chapter text can still reach the AI.</p>
+                <p class="sillynovel-bible-note-text">The Story Bible and lorebook attachments are stored with your project. Writing prompts can include visible entries and matched lore. Secrets written into the chapter or an activated lorebook can reach the AI.</p>
                 <div class="sillynovel-bible-toolbar">
                     <button type="button" class="sillynovel-bible-add">New entry</button>
                     <button type="button" class="sillynovel-bible-copy" hidden>Copy my edits</button>
@@ -138,6 +138,11 @@
                     <span class="sillynovel-bible-pending" hidden></span>
                 </div>
                 <textarea class="sillynovel-bible-copy-text" rows="6" readonly hidden aria-label="Your edits, to copy by hand"></textarea>
+                <details class="sillynovel-bible-lorebooks" hidden>
+                    <summary>Lorebooks</summary>
+                    <div class="sillynovel-bible-lorebook-options"></div>
+                    <p class="sillynovel-bible-hint sillynovel-bible-lorebook-status" role="status"></p>
+                </details>
                 <div class="sillynovel-bible-columns">
                     <ul class="sillynovel-bible-list"></ul>
                     <div class="sillynovel-bible-form" hidden>

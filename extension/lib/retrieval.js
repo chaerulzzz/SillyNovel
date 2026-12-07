@@ -46,8 +46,9 @@ export class NotImplementedError extends Error {
  *   aiVisible: boolean, revealAfter: string|null, knowledgeNote: string}} BibleEntry
  * @typedef {{schemaVersion: number, entries: BibleEntry[], lorebooks: string[]}} Bible
  *
- * @typedef {{uid: number, key: string[], keysecondary: string[],
- *   selectiveLogic: 0|1|2|3, constant: boolean, disable: boolean,
+ * @typedef {{uid: number, key: string[], keysecondary: string[], selective?: boolean,
+ *   selectiveLogic: 0|1|2|3, constant: boolean, disable: boolean, unsupportedRegex?: boolean,
+ *   caseSensitive?: boolean|null, matchWholeWords?: boolean|null,
  *   comment: string, content: string}} LoreEntry
  *   selectiveLogic follows SillyTavern: 0 AND ANY, 1 NOT ALL, 2 NOT ANY, 3 AND ALL.
  * @typedef {{name: string, entries: Object<string, LoreEntry>}} LoreBook
@@ -185,9 +186,128 @@ function scanChapter(text, { start: windowStart, end, words }, aliases) {
     }));
 }
 
+const LORE_WORD_CHARACTER = /\w/;
+
+/**
+ * Whether SillyTavern would read this key as a regex. Mirrors its
+ * `parseRegexFromString` (world-info.js:2821 in 1.18.0): `/pattern/flags` with
+ * only valid flags, no unescaped `/` inside the pattern, and a pattern that
+ * compiles. Anything else, such as `/usr/bin`, is a literal key there and here.
+ */
+export function isRegexLoreKey(key) {
+    const match = key.trim().match(/^\/([\w\W]+?)\/([gimsuy]*)$/);
+    if (!match || /(^|[^\\])\//.test(match[1])) return false;
+    try {
+        new RegExp(match[1].replace('\\/', '/'), match[2]);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export function loreEntryId({ book, uid }) {
+    return book + '#' + uid;
+}
+
+function loreSegment(text, { start, end }, followingWords) {
+    const source = text.slice(start, end);
+    const lower = source.toLowerCase();
+    const index = (value) => ({ text: value, wordStarts: Array.from(value.matchAll(/\S+/g), (word) => word.index) });
+    const sensitive = index(source);
+    // A Rewrite or Expand window can end mid-word. The character past the
+    // cutoff decides the whole-word boundary, as `afterAnchor` does for aliases.
+    const after = text[end] ?? '';
+    return { sensitive, insensitive: source === lower ? sensitive : index(lower), followingWords, after };
+}
+
+function loreKeyDistance(segments, key, { caseSensitive, matchWholeWords }) {
+    const query = caseSensitive ? key : key.toLowerCase();
+    const wholeWord = matchWholeWords && !/\s/.test(query);
+    let distance = Infinity;
+    for (const { sensitive, insensitive, followingWords, after } of segments) {
+        const { text, wordStarts } = caseSensitive ? sensitive : insensitive;
+        let start = text.lastIndexOf(query);
+        while (start >= 0) {
+            const end = start + query.length;
+            // SillyTavern uses ASCII \W boundaries, including for non-ASCII keys.
+            if (!wholeWord || (!LORE_WORD_CHARACTER.test(text[start - 1] ?? '')
+                && !LORE_WORD_CHARACTER.test(text[end] ?? after))) {
+                distance = Math.min(distance, wordsAfter(wordStarts, end) + followingWords);
+                break;
+            }
+            if (start === 0) break;
+            start = text.lastIndexOf(query, start - 1);
+        }
+    }
+    return distance;
+}
+
+function passesLoreSecondary(logic, hits) {
+    switch (logic ?? 0) {
+        case 0: return hits.some(Boolean);
+        case 1: return !hits.every(Boolean);
+        case 2: return !hits.some(Boolean);
+        case 3: return hits.every(Boolean);
+        default: return false;
+    }
+}
+
+function selectLore(books, segments, excluded) {
+    const active = [];
+    for (const { name: book, entries } of books) {
+        for (const entry of Object.values(entries)) {
+            const { uid, comment = '', content, constant = false } = entry;
+            const id = loreEntryId({ book, uid });
+            const reject = (reason) => excluded.push({ id, tier: 'lore', reason });
+            if (entry.disable) {
+                reject('disabled');
+                continue;
+            }
+
+            const primary = (entry.key ?? []).map((key) => key.trim()).filter(Boolean);
+            const secondary = (entry.keysecondary ?? []).map((key) => key.trim()).filter(Boolean);
+            if (entry.unsupportedRegex || [...primary, ...secondary].some(isRegexLoreKey)) {
+                reject('unsupported-regex');
+                continue;
+            }
+            if (!content.trim()) {
+                reject('empty-content');
+                continue;
+            }
+
+            let distance = Infinity;
+            const matchedKeys = [];
+            for (const key of primary) {
+                const match = loreKeyDistance(segments, key, entry);
+                if (Number.isFinite(match)) {
+                    distance = Math.min(distance, match);
+                    matchedKeys.push(key);
+                }
+            }
+            if (!constant && !matchedKeys.length) {
+                reject('no-match');
+                continue;
+            }
+
+            if (!constant && entry.selective && secondary.length) {
+                const hits = secondary.map((key) => Number.isFinite(loreKeyDistance(segments, key, entry)));
+                if (!passesLoreSecondary(entry.selectiveLogic, hits)) {
+                    reject('secondary-logic');
+                    continue;
+                }
+                matchedKeys.push(...secondary.filter((key, index) => hits[index]));
+            }
+            active.push({ book, uid, comment, constant, content, matchedKeys: [...new Set(matchedKeys)], distance });
+        }
+    }
+
+    active.sort((a, b) => Number(b.constant) - Number(a.constant) || a.distance - b.distance
+        || compareText(a.comment, b.comment) || compareText(a.book, b.book) || a.uid - b.uid);
+    return active.map(({ distance, ...entry }) => entry);
+}
+
 /**
  * Select the Story Bible and World Info context for one action.
- * Checkpoint 7 adds World Info scanning.
  *
  * Input:
  * - `action`: 'continue' | 'rewrite' | 'expand' | 'summarize' | 'brainstorm'.
@@ -207,7 +327,7 @@ function scanChapter(text, { start: windowStart, end, words }, aliases) {
  * - **Window.** `windowWords` words ending at the anchor. If the chapter holds
  *   fewer words before the anchor, the window extends into the previous
  *   chapter in `chapterOrder` when the target chapter has eligible Bible
- *   entries or attached lore. Scan each chapter separately. If the previous
+ *   entries or loaded lore with an enabled entry. Scan each chapter separately. If the previous
  *   text is missing, `needsText` tells the caller to read it and rerun selection.
  * - **Distance.** The number of words between the end of a mention and the
  *   anchor. Nearest means smallest.
@@ -228,7 +348,7 @@ function scanChapter(text, { start: windowStart, end, words }, aliases) {
  *      those characters counts toward the limit and stays in the pinned tier;
  *   3. **direct** — every other visible entry named in the window, same order;
  *   4. **lore** — activated World Info: constant entries first, then the same
- *      order, with the comment and then the uid as tie-breakers;
+ *      order by primary-key distance, comment, book name and numeric uid;
  *   5. **related** — one hop from EVERY visible entry named in the window,
  *      whatever tier it landed in. A pinned entry that is also named still
  *      expands, because a tier is where an entry is placed, not whether it
@@ -243,7 +363,8 @@ function scanChapter(text, { start: windowStart, end, words }, aliases) {
  *   part.
  * - `needsText`: a chapter id the caller must read and supply, or null.
  * - `tiers`: `{pinned, cast, direct, related}` as entry ids, plus `lore` as
- *   `[{book, uid, constant, content}]`.
+ *   `[{book, uid, comment, constant, content, matchedKeys}]`.
+ * - `lore`: `{attached, loaded}` book counts.
  * - `matches`: `[{id, alias, distance, shared}]`, where `shared` means another
  *   entry matched the same alias.
  * - `views`: `{[id]: EntryView}` for every entry in a tier.
@@ -259,7 +380,7 @@ function scanChapter(text, { start: windowStart, end, words }, aliases) {
  * @param {object} input
  * @returns {object}
  */
-export function selectContext({ action, chapterId, chapterOrder, texts, selection, bible, settings = {} }) {
+export function selectContext({ action, chapterId, chapterOrder, texts, selection, bible, lore = [], settings = {} }) {
     const text = texts[chapterId] ?? '';
     const selectedEnd = action === 'rewrite' || action === 'expand' ? selection?.end : undefined;
     const offset = Math.min(text.length, Math.max(0, selectedEnd ?? text.length));
@@ -281,19 +402,23 @@ export function selectContext({ action, chapterId, chapterOrder, texts, selectio
     const windowWords = settings.windowWords ?? RETRIEVAL_DEFAULTS.windowWords;
     const currentWindow = windowBefore(text, offset, windowWords);
     const remainingWords = windowWords - currentWindow.words;
-    const previousId = remainingWords > 0 && (eligible.size || bible.lorebooks.length)
+    const hasEnabledLore = lore.some(({ entries }) => Object.values(entries).some(({ disable }) => !disable));
+    const previousId = remainingWords > 0 && (eligible.size || hasEnabledLore)
         ? chapterOrder[chapterIndex - 1] ?? null : null;
     const needsText = previousId && !Object.hasOwn(texts, previousId) ? previousId : null;
 
     const matchesById = new Map();
     let previousChapterId = null;
     let words = currentWindow.words;
+    const loreSegments = [];
     if (!needsText) {
         const aliases = indexAliases(eligible.values());
+        if (hasEnabledLore && currentWindow.words) loreSegments.push(loreSegment(text, currentWindow, 0));
         if (previousId) {
             const previousText = texts[previousId];
             const previousWindow = windowBefore(previousText, previousText.length, remainingWords);
             if (previousWindow.words > 0) {
+                if (hasEnabledLore) loreSegments.push(loreSegment(previousText, previousWindow, currentWindow.words));
                 previousChapterId = previousId;
                 words += previousWindow.words;
                 for (const match of scanChapter(previousText, previousWindow, aliases)) {
@@ -356,6 +481,7 @@ export function selectContext({ action, chapterId, chapterOrder, texts, selectio
             if (!Object.hasOwn(views, id)) excluded.push({ id, reason: 'no-match' });
         }
     }
+    const activatedLore = needsText ? [] : selectLore(lore, loreSegments, excluded);
     excluded.sort((left, right) => compareText(left.id, right.id));
     droppedRelationships.sort((left, right) => compareText(left.from, right.from)
         || compareText(left.targetId, right.targetId));
@@ -366,7 +492,8 @@ export function selectContext({ action, chapterId, chapterOrder, texts, selectio
         window: { words, chapterIds: previousChapterId ? [chapterId, previousChapterId] : [chapterId] },
         sources: { previousChapterId },
         needsText,
-        tiers: { pinned, cast, direct, lore: [], related },
+        tiers: { pinned, cast, direct, lore: activatedLore, related },
+        lore: { attached: bible.lorebooks.length, loaded: lore.length },
         matches,
         views,
         excluded,
@@ -458,6 +585,7 @@ async function fitProse(text, ranges, allowance, countTokens, fullTokens, anchor
  * - `prose`: `{text, anchor: {start, end}, action}`.
  * - `selection`: the output of selectContext.
  * - `renderEntry`: `(view, firstStory) => string` — the entry and its framing.
+ * - `renderLore`: `(item, firstLore) => string` — optional lore framing callback.
  * - `countTokens`: `async (text) => number`.
  * - `settings`: overrides of RETRIEVAL_DEFAULTS.
  *
@@ -494,7 +622,7 @@ async function fitProse(text, ranges, allowance, countTokens, fullTokens, anchor
  */
 export async function fitContext({
     contextTokens, reserveTokens, marginTokens, fixed, prose, selection,
-    renderEntry, countTokens, proseOverhead = 0, settings = {},
+    renderEntry, renderLore = (item) => item.content, countTokens, proseOverhead = 0, settings = {},
 }) {
     if (selection.empty && prose.action === 'continue') return { ok: true, path: 'phase3' };
 
@@ -515,17 +643,19 @@ export async function fitContext({
     const minimum = spanCanFit && fullTokens > 0
         ? Math.min(proseMinTokens + proseOverhead, remaining, fullTokens + proseOverhead) : 0;
     const included = [];
-    const excluded = selection.excluded.map(({ id, reason }) => ({ id, tier: null, reason }));
+    const excluded = selection.excluded.map(({ id, reason, tier = null }) => ({ id, tier, reason }));
     let hasStory = false;
+    let hasLore = false;
 
     async function countEntry(tier, id, lore) {
-        const entryText = tier === 'lore' ? lore.content : renderEntry(selection.views[id], !hasStory);
+        const entryText = tier === 'lore' ? renderLore(lore, !hasLore) : renderEntry(selection.views[id], !hasStory);
         return { id, tier, reason: tier, tokens: await countTokens(entryText) };
     }
 
     function include(entry) {
         included.push(entry);
-        if (entry.tier !== 'lore') hasStory = true;
+        if (entry.tier === 'lore') hasLore = true;
+        else hasStory = true;
     }
 
     for (const tier of ['pinned', 'cast']) {
@@ -549,7 +679,7 @@ export async function fitContext({
 
     for (const tier of ['direct', 'lore', 'related']) {
         for (const item of selection.tiers[tier]) {
-            const id = tier === 'lore' ? item.book + '#' + item.uid : item;
+            const id = tier === 'lore' ? loreEntryId(item) : item;
             const entry = await countEntry(tier, id, item);
             if (optionalTokens + entry.tokens <= optionalCapTokens) {
                 include(entry);

@@ -20,7 +20,7 @@
  * to that pinned source and are the first thing to re-check after an upgrade.
  */
 
-import { fitContext, renderEntry } from './retrieval.js';
+import { fitContext, loreEntryId, renderEntry } from './retrieval.js';
 
 const EXTENSION_NAME = 'sillynovel-writing';
 
@@ -45,11 +45,11 @@ export const PROMPT_BLOCKS = [
 
 /** Blocks that have yet to be connected to prompt assembly. */
 const DEFERRED_BLOCKS = {
-    LORE: 'deferred to World Info integration',
     'EARLIER CHAPTERS': 'not implemented until Phase 3',
 };
 
 const STORY_STATE = 'ESTABLISHED STORY STATE';
+const LORE = 'LORE';
 const EMPTY_CONTEXT = {
     empty: true, tiers: { pinned: [], cast: [], direct: [], lore: [], related: [] }, views: {}, excluded: [],
 };
@@ -621,7 +621,8 @@ export async function buildPrompt(action, {
     const count = phase3 ? countTokens : cachedCounter();
     const manuscriptHeader = renderBlock('MANUSCRIPT', '');
     const framing = `${instructionBlock}\n\n${contractBlock}`;
-    let framingTokens = await count(phase3 ? `${framing}\n\n${manuscriptHeader}` : framing);
+    let framingTokens = phase3 ? await count(`${framing}\n\n${manuscriptHeader}`)
+        : await count(instructionBlock) + await count(contractBlock);
     const proseOverhead = phase3 ? 0 : await count(manuscriptHeader);
 
     const profileText = renderProfileText(profile);
@@ -672,6 +673,9 @@ export async function buildPrompt(action, {
             const body = renderEntry(view);
             return first ? renderBlock(STORY_STATE, body) : `\n\n${body}`;
         },
+        renderLore({ content }, first) {
+            return first ? renderBlock(LORE, content) : `\n\n${content}`;
+        },
         countTokens: count,
         proseOverhead,
     });
@@ -712,6 +716,10 @@ export async function buildPrompt(action, {
     const storyEntries = (fit.included ?? []).filter(({ tier }) => tier !== 'lore');
     const storyText = storyEntries.map(({ id }) => renderEntry(context.views[id])).join('\n\n');
     const storyTokens = storyEntries.reduce((sum, entry) => sum + entry.tokens, 0);
+    const loreEntries = (fit.included ?? []).filter(({ tier }) => tier === 'lore');
+    const activeLore = new Map(context.tiers.lore.map((item) => [loreEntryId(item), item.content]));
+    const loreText = loreEntries.map(({ id }) => activeLore.get(id)).join('\n\n');
+    const loreTokens = loreEntries.reduce((sum, entry) => sum + entry.tokens, 0);
 
     const blocks = PROMPT_BLOCKS.map((label) => {
         if (label === 'WRITING PROFILE') {
@@ -724,6 +732,16 @@ export async function buildPrompt(action, {
             return storyText
                 ? { label, included: true, reason: 'included', tokens: storyTokens, content: storyText }
                 : { label, included: false, reason: 'no Story Bible entries selected', tokens: 0, content: '' };
+        }
+
+        if (label === LORE) {
+            if (loreText) return { label, included: true, reason: 'included', tokens: loreTokens, content: loreText };
+
+            let reason = 'no lore activated';
+            if (!context.lore?.attached) reason = 'no lorebooks attached';
+            else if (!context.lore.loaded) reason = 'every attached lorebook failed to load';
+            else if (context.tiers.lore.length) reason = 'all activated lore exceeded the optional cap';
+            return { label, included: false, reason, tokens: 0, content: '' };
         }
 
         if (label === 'MANUSCRIPT') {
@@ -766,6 +784,7 @@ export async function buildPrompt(action, {
     const messages = [
         ...(profileBlock ? [{ role: 'system', content: profileBlock }] : []),
         ...(storyText ? [{ role: 'system', content: renderBlock(STORY_STATE, storyText) }] : []),
+        ...(loreText ? [{ role: 'system', content: renderBlock(LORE, loreText) }] : []),
         ...(fitted.text ? [{ role: 'user', content: renderBlock('MANUSCRIPT', fitted.text) }] : []),
         ...(selectionBlock ? [{ role: 'user', content: selectionBlock }] : []),
         { role: 'system', content: instructionBlock },
@@ -778,7 +797,7 @@ export async function buildPrompt(action, {
         action,
         messages,
         blocks,
-        inputTokens: framingTokens + profileTokens + selectionTokens + storyTokens + fitted.tokens,
+        inputTokens: framingTokens + profileTokens + selectionTokens + storyTokens + loreTokens + fitted.tokens,
         framingTokens,
         profileTokens,
         profileText,

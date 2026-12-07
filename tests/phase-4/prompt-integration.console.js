@@ -6,6 +6,7 @@
     const base = '/scripts/extensions/third-party/sillynovel-writing/lib/';
     const { openPanel, closePanel, isPanelOpen } = await import(base + 'panel.js');
     const { getWorkspace } = await import(base + 'session.js');
+    const { autoSaveBible } = await import(base + 'bible-view.js');
     if (isPanelOpen()) throw new Error('Close the workspace before running this harness.');
 
     const projectId = crypto.randomUUID();
@@ -95,7 +96,7 @@
         const path = input.slice(prefix.length);
         const method = init?.method ?? 'GET';
         if (method === 'PUT' && path === projectPath + '/bible') {
-            storedBible = JSON.parse(init.body);
+            storedBible = JSON.parse(init.body).bible;
             return Promise.resolve(Response.json({ bible: storedBible, etag }));
         }
         if (method === 'PUT' && path === activePath + '/notes') {
@@ -198,10 +199,11 @@
             generated.length === 0 && Boolean(actionNote(panel).querySelector('.sillynovel-inline-retry')));
 
         await preflight(panel);
-        const navButton = panel.querySelector('.sillynovel-chapter-entry[data-chapter-id="' + previousId + '"]');
+        const navButton = () => panel.querySelector('.sillynovel-chapter-entry[data-chapter-id="' + previousId + '"]');
+        const navigationReads = previousReads;
         predecessorOverride = () => Response.json({ error: 'navigation failed' }, { status: 503 });
-        navButton.click();
-        await until(() => !navButton.disabled, 'aborted navigation settle');
+        navButton().click();
+        await until(() => previousReads > navigationReads && navButton()?.disabled === false, 'aborted navigation settle');
         predecessorOverride = undefined;
         const readsAfterAbort = previousReads;
         query(panel, 'preflight-confirm').click();
@@ -238,10 +240,15 @@
             && /Reload or fix the Story Bible/.test(query(panel, 'inspector-status').textContent));
     } finally {
         releaseHeld?.(Response.json({ id: previousId, content: '', etag }));
-        closePanel();
-        window.fetch = realFetch;
-        SillyTavern.getContext = realGetContext;
-        console.table(results);
+        const live = document.getElementById('sillynovel-panel');
+        try {
+            if (live && await autoSaveBible(live) === 'dirty') await autoSaveBible(live);
+        } finally {
+            closePanel();
+            window.fetch = realFetch;
+            SillyTavern.getContext = realGetContext;
+            console.table(results);
+        }
     }
     return results;
 })();

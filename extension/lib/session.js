@@ -601,8 +601,8 @@ export async function revalidatePreviousChapter({
 }
 
 /**
- * Finish selection from the open editor's text. This read path resolves
- * predecessor text and its ETag together. A null result belongs to a
+ * Finish selection from the open editor's text and the caller's loaded lore.
+ * This read path resolves predecessor text and its ETag together. A null result belongs to a
  * superseded action. A read error belongs to a current, retryable action.
  */
 export async function loadRetrievalContext(input) {
