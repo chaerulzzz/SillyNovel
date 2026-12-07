@@ -24,6 +24,7 @@ import {
     getProfile,
     getProfileHalt,
     getWorkspaceGeneration,
+    isChapterNavigationPending,
     isCurrentTarget,
     recordDraft,
     getWorkspace,
@@ -33,6 +34,7 @@ import {
     saveChapter,
     saveNotes,
     saveProfile,
+    withChapterNavigation,
 } from './session.js';
 import {
     ACTIONS,
@@ -598,16 +600,19 @@ function handleNotesChange(panel) {
  * refusal aborts.
  *
  * @param {HTMLElement} panel
+ * @param {() => boolean} isCurrent
  * @returns {Promise<boolean>} false means do NOT navigate
  */
-async function flushBeforeNavigation(panel) {
+async function flushBeforeNavigation(panel, isCurrent) {
     let ok = true;
 
     for (const saver of SAVERS) {
+        if (!isCurrent()) return false;
         if (!(await saver.flush(panel))) {
             ok = false;
         }
     }
+    if (!isCurrent()) return false;
 
     // A later saver's refusal must not leave "Opening chapter…" standing over
     // the chapter's own halt or recovery banner.
@@ -659,23 +664,16 @@ async function runAction(panel, { entry, message, run, retry }) {
 
     setSaveStatus(panel, 'busy', message);
 
+    let workspace;
     try {
-        const workspace = await run();
+        workspace = await run();
 
         if (!panel.isConnected) {
             return;
         }
 
-        // null means a later click superseded this one, so this result must not
-        // decide which chapter is open. Repaint from the CURRENT state instead
-        // of skipping: a superseded action can still have changed something the
-        // view shows — addChapter refreshes the chapter list even when its own
-        // final open loses — and skipping would leave the new chapter missing
-        // from the nav until the next full resolve.
-        const paint = workspace ?? getWorkspace();
-
-        if (paint) {
-            renderWorkspaceContent(panel, paint);
+        if (workspace) {
+            renderWorkspaceContent(panel, workspace);
         }
     } catch (error) {
         // A flush abort is not a new failure: flushBeforeNavigation has already
@@ -689,6 +687,12 @@ async function runAction(panel, { entry, message, run, retry }) {
             }
         }
     } finally {
+        // A superseded create can refresh the list even if the winning open
+        // fails. Paint only the rail when no chapter was installed.
+        if (!workspace && panel.isConnected && !isChapterNavigationPending()) {
+            const liveWorkspace = getWorkspace();
+            if (liveWorkspace) renderNav(panel, liveWorkspace);
+        }
         // Per element, and only if it is still mounted: a stale response for one
         // chapter must not clear the busy indicator on another, and a re-render
         // may have replaced this element entirely.
@@ -716,16 +720,18 @@ class FlushAborted extends Error {}
  * "superseded", so the stale path simply returns null.
  *
  * @param {HTMLElement} panel
- * @param {() => Promise<object|null>} navigate
+ * @param {(token: number) => Promise<object|null>} navigate
  */
 function flushThenNavigate(panel, navigate) {
-    return async () => {
-        if (!(await flushBeforeNavigation(panel))) {
+    return () => withChapterNavigation(async (token, isCurrent) => {
+        const flushed = await flushBeforeNavigation(panel, isCurrent);
+        if (!isCurrent()) return null;
+        if (!flushed) {
             throw new FlushAborted('navigation aborted: unsaved changes could not be saved');
         }
 
-        return navigate();
-    };
+        return navigate(token);
+    });
 }
 
 function selectChapter(panel, chapterId) {
@@ -734,7 +740,7 @@ function selectChapter(panel, chapterId) {
     return runAction(panel, {
         entry,
         message: 'Opening chapter…',
-        run: flushThenNavigate(panel, () => openChapter(chapterId)),
+        run: flushThenNavigate(panel, (token) => openChapter(chapterId, token)),
         retry: () => selectChapter(panel, chapterId),
     });
 }
@@ -748,7 +754,7 @@ function createChapter(panel) {
     return runAction(panel, {
         entry: panel.querySelector('.sillynovel-new-chapter'),
         message: 'Creating chapter…',
-        run: flushThenNavigate(panel, () => addChapter()),
+        run: flushThenNavigate(panel, (token) => addChapter(token)),
         retry: () => createChapter(panel),
     });
 }

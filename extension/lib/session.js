@@ -12,6 +12,7 @@
 
 import * as api from './api.js';
 import * as recovery from './recovery.js';
+import { selectContext } from './retrieval.js';
 
 const SETTINGS_KEY = 'sillynovel';
 
@@ -82,6 +83,7 @@ let pendingChapterId = null;
  * rather than whichever response happens to land last.
  */
 let openToken = 0;
+let pendingNavigation = null;
 
 /**
  * Bumped whenever `current` is replaced or discarded.
@@ -295,14 +297,13 @@ async function resolve() {
         project.chapters = [...(Array.isArray(project.chapters) ? project.chapters : []), chapter];
     }
 
-    await settlePendingSave(chapter.id);
     await settlePendingNotesSave(chapter.id);
 
     // The notes are a second document per chapter and read beside it; a failed
     // notes read aborts the open like any other read — without an etag no save
     // is possible.
     const [loaded, loadedNotes] = await Promise.all([
-        api.getChapter(project.id, chapter.id),
+        readChapterAfterSaves(project.id, chapter.id),
         api.getNotes(project.id, chapter.id),
     ]);
 
@@ -375,8 +376,11 @@ export function resolveWorkspace() {
  *   fresh one, which is what a direct nav click wants
  * @returns {Promise<object|null>} the workspace, or null if superseded
  */
-export async function openChapter(chapterId, token = ++openToken) {
-    if (!current) {
+export async function openChapter(chapterId, token) {
+    if (token === undefined) {
+        return withChapterNavigation((reservedToken) => openChapter(chapterId, reservedToken));
+    }
+    if (!current || token !== openToken) {
         return null;
     }
 
@@ -384,12 +388,12 @@ export async function openChapter(chapterId, token = ++openToken) {
     let loaded;
     let loadedNotes;
 
-    await settlePendingSave(chapterId);
     await settlePendingNotesSave(chapterId);
+    if (token !== openToken) return null;
 
     try {
         [loaded, loadedNotes] = await Promise.all([
-            api.getChapter(projectId, chapterId),
+            readChapterAfterSaves(projectId, chapterId, () => token === openToken),
             api.getNotes(projectId, chapterId),
         ]);
     } catch (error) {
@@ -403,6 +407,11 @@ export async function openChapter(chapterId, token = ++openToken) {
     if (token !== openToken || !current || current.project.id !== projectId) {
         return null;
     }
+
+    // IndexedDB can also yield to a newer navigation. Commit the chapter and
+    // its recovery offer together once both are ready.
+    const offer = await evaluateOffer(projectId, chapterId, loaded.content, loaded.etag);
+    if (token !== openToken || !current || current.project.id !== projectId) return null;
 
     // getChapter returns {id, content, etag} and no title, so the title comes
     // from the project's own listing.
@@ -418,10 +427,7 @@ export async function openChapter(chapterId, token = ++openToken) {
     halted = null;
     notesHalt = null;
 
-    // ⚠️ Only now, past the token and generation gate above. Evaluating on the
-    // raw read would let a SUPERSEDED read for chapter A raise a banner over
-    // chapter B — the offer belongs to whichever chapter actually installed.
-    pendingOffer = await evaluateOffer(projectId, chapterId, loaded.content, loaded.etag);
+    pendingOffer = offer;
 
     remember(projectId, chapterId);
 
@@ -435,10 +441,11 @@ export async function openChapter(chapterId, token = ++openToken) {
  * @returns {Promise<object|null>}
  */
 async function add(token) {
-    if (!current) {
+    if (!current || token !== openToken) {
         return null;
     }
 
+    const workspace = current;
     const projectId = current.project.id;
     let chapterId = pendingChapterId;
 
@@ -449,7 +456,7 @@ async function add(token) {
         // If the workspace went away mid-create, do NOT record the id: it would
         // outlive the state it describes. The chapter exists and the next
         // resolve() will list it, which is all the id was for.
-        if (!current || current.project.id !== projectId) {
+        if (current !== workspace) {
             return null;
         }
 
@@ -459,7 +466,7 @@ async function add(token) {
 
     const project = await api.getProject(projectId);
 
-    if (!current || current.project.id !== projectId) {
+    if (current !== workspace) {
         return null;
     }
 
@@ -474,7 +481,7 @@ async function add(token) {
 
     // Reached only when the open succeeded or was superseded; both mean the
     // chapter is on the server and in the listing, so the gap is closed.
-    pendingChapterId = null;
+    if (current === workspace && pendingChapterId === chapterId) pendingChapterId = null;
 
     return opened;
 }
@@ -483,25 +490,46 @@ async function add(token) {
  * Add a chapter to the open project.
  *
  * Single-flight, because a duplicate here cannot be undone before Phase 5 adds
- * deletion. The token is reserved HERE, at the click, so that if the author
+ * deletion. The view reserves the token before flushing, so that if the author
  * navigates elsewhere while this is in flight the nav click is the later intent
  * and wins: the chapter is still created and listed, it just does not yank the
  * author off the chapter they chose.
  *
  * @returns {Promise<object|null>}
  */
-export function addChapter() {
+export function addChapter(token) {
     if (addInFlight) {
         return addInFlight;
     }
 
-    const token = ++openToken;
+    if (token === undefined) {
+        return withChapterNavigation((reservedToken) => addChapter(reservedToken));
+    }
 
     addInFlight = add(token).finally(() => {
         addInFlight = null;
     });
 
     return addInFlight;
+}
+
+/** Reserve intent before the view starts flushing its per-document savers. */
+export async function withChapterNavigation(navigate) {
+    const token = ++openToken;
+    pendingNavigation = token;
+    try {
+        const result = await navigate(token, () => token === openToken);
+        return token === openToken ? result : null;
+    } catch (error) {
+        if (token !== openToken) return null;
+        throw error;
+    } finally {
+        if (pendingNavigation === token) pendingNavigation = null;
+    }
+}
+
+export function isChapterNavigationPending() {
+    return pendingNavigation !== null;
 }
 
 /**
@@ -517,20 +545,70 @@ export function addChapter() {
  * The save's own outcome is irrelevant here: whether it succeeded or failed,
  * the read that follows is what establishes the revision we go on to use.
  *
+ * @param {string} projectId
  * @param {string} chapterId
+ * @param {() => boolean} isCurrent
  */
-async function settlePendingSave(chapterId) {
-    const running = saveInFlight.get(chapterId);
-
-    if (!running) {
-        return;
+async function readChapterAfterSaves(projectId, chapterId, isCurrent = () => true) {
+    while (isCurrent() && saveInFlight.has(chapterId)) {
+        try {
+            await saveInFlight.get(chapterId);
+        } catch {
+            // The read establishes the server revision even if a PUT failed.
+        }
     }
+    return isCurrent() ? api.getChapter(projectId, chapterId) : null;
+}
 
+export class PreviousChapterReadError extends Error {
+    constructor(chapterId, cause) {
+        super('Could not read the previous chapter. ' + cause.message, { cause });
+        this.name = 'PreviousChapterReadError';
+        this.chapterId = chapterId;
+    }
+}
+
+/**
+ * Finish selection from the open editor's text. This read path resolves
+ * predecessor text and its ETag together. A null result belongs to a
+ * superseded action. A read error belongs to a current, retryable action.
+ */
+export async function loadRetrievalContext(input) {
+    const workspace = current;
+    const token = openToken;
+    const chapterId = input.chapterId;
+    const isCurrent = () => current === workspace && current?.chapter.id === chapterId
+        && token === openToken && !isChapterNavigationPending();
+    if (!isCurrent()) return null;
+
+    const currentInput = { ...input, texts: { [chapterId]: input.texts[chapterId] } };
+    let selection = selectContext(currentInput);
+    const previousId = selection.needsText;
+    if (!previousId) return { selection, previousChapterEtag: null };
+
+    // Preserve the action inputs across asynchronous reads. A caller can
+    // validate live edits separately before using this snapshot in a prompt.
+    const snapshot = structuredClone(currentInput);
+
+    let loaded;
     try {
-        await running;
-    } catch {
-        // Deliberately ignored — see above.
+        loaded = await readChapterAfterSaves(workspace.project.id, previousId, isCurrent);
+        if (!isCurrent()) return null;
+        if (loaded.id !== previousId || typeof loaded.content !== 'string') {
+            throw new Error('The server did not return the requested chapter text.');
+        }
+    } catch (error) {
+        if (!isCurrent()) return null;
+        throw new PreviousChapterReadError(previousId, error);
     }
+    if (!isCurrent()) return null;
+
+    snapshot.texts[previousId] = loaded.content;
+    selection = selectContext(snapshot);
+    return {
+        selection,
+        previousChapterEtag: selection.sources.previousChapterId ? loaded.etag : null,
+    };
 }
 
 /**
@@ -803,6 +881,7 @@ export function resetWorkspace() {
     current = null;
     pendingChapterId = null;
     openToken += 1;
+    pendingNavigation = null;
 
     // Anything already in flight belongs to the workspace being torn down.
     // saveInFlight is deliberately left alone — see its declaration.

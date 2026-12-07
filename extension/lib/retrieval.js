@@ -1,11 +1,8 @@
 /**
  * SillyNovel — deterministic Story Bible retrieval and context budgeting.
  *
- * Phase 4 checkpoint 1: the CONTRACT only. Both entry points throw
- * NotImplementedError until checkpoints 4–6 fill them in, and nothing in the
- * extension imports this module yet. The behaviour each must have is pinned
- * down by tests/phase-4/retrieval.test.js; the rules are docs/ARCHITECTURE.md
- * §4, §5.2 and §6 (Phase 4 plan, revision 4).
+ * The behavior is pinned down by tests/phase-4/retrieval.test.js and
+ * docs/ARCHITECTURE.md §4, §5.2 and §6 (Phase 4 plan, revision 4).
  *
  * ⚠️ PURE. No SillyTavern globals, no DOM, no network, no clock. Everything it
  * reads arrives as an argument, so Node can test it and a reopened chapter
@@ -62,8 +59,135 @@ export class NotImplementedError extends Error {
  *   relationship to one.
  */
 
+const WORD_CHARACTER = /[\p{L}\p{N}\p{M}\p{Pc}]/u;
+const SPACE = /\s/u;
+
+function compareText(left, right) {
+    if (left < right) return -1;
+    if (left > right) return 1;
+    return 0;
+}
+
+function exclusionReason(entry, chapterPositions, chapterIndex) {
+    if (entry.aiVisible !== true) return 'author-only';
+    if (entry.revealAfter === null) return null;
+
+    const revealIndex = chapterPositions.get(entry.revealAfter);
+    if (revealIndex === undefined) return 'reveal-chapter-missing';
+    if (revealIndex >= chapterIndex) return 'not-yet-revealed';
+    return null;
+}
+
+/** Index literal NFC spellings once, sharing prefixes and identical aliases. */
+function indexAliases(entries) {
+    const root = new Map();
+    for (const entry of entries) {
+        for (const spelling of [entry.name, ...entry.aliases]) {
+            let children = root;
+            let node;
+            for (const character of spelling.normalize('NFC')) {
+                node = children.get(character);
+                if (!node) {
+                    node = { children: new Map(), spellings: null };
+                    children.set(character, node);
+                }
+                children = node.children;
+            }
+            if (!node) continue;
+            node.spellings ??= new Map();
+            // The first spelling wins if this entry repeats the same NFC form.
+            if (!node.spellings.has(entry.id)) node.spellings.set(entry.id, spelling);
+        }
+    }
+    return root;
+}
+
+/** Count whitespace-delimited words starting at or after the mention ends. */
+function wordsAfter(wordStarts, end) {
+    let left = 0;
+    let right = wordStarts.length;
+    while (left < right) {
+        const middle = Math.floor((left + right) / 2);
+        if (wordStarts[middle] < end) left = middle + 1;
+        else right = middle;
+    }
+    return wordStarts.length - left;
+}
+
+function windowBefore(text, offset, limit) {
+    // Editor offsets refer to the original UTF-16 text. Keep a clipped
+    // surrogate pair out of the scan.
+    const splitSurrogate = offset > 0 && text.codePointAt(offset - 1) > 0xffff;
+    const end = splitSurrogate ? offset - 1 : offset;
+    let start = end;
+    let words = 0;
+    while (start > 0 && words < limit) {
+        while (start > 0 && SPACE.test(text[start - 1])) start -= 1;
+        if (start === 0) break;
+        while (start > 0 && !SPACE.test(text[start - 1])) start -= 1;
+        words += 1;
+    }
+    return { start, end, words };
+}
+
+function scanChapter(text, { start: windowStart, end, words }, aliases) {
+    if (!words || !aliases.size) return [];
+    const nextCodePoint = text.codePointAt(end);
+    const afterAnchor = nextCodePoint === undefined ? '' : String.fromCodePoint(nextCodePoint);
+    const characters = Array.from(text.slice(windowStart, end).normalize('NFC'));
+    const wordStarts = [];
+    const lastMentions = new Map();
+    let inWord = false;
+
+    for (let start = 0; start < characters.length; start += 1) {
+        const character = characters[start];
+        if (SPACE.test(character)) {
+            inWord = false;
+        } else if (!inWord) {
+            wordStarts.push(start);
+            inWord = true;
+        }
+
+        let node = aliases.get(character);
+        if (!node || WORD_CHARACTER.test(characters[start - 1] ?? '')) continue;
+
+        for (let after = start + 1; node; after += 1) {
+            const following = characters[after] ?? afterAnchor;
+            if (node.spellings && !WORD_CHARACTER.test(following)) {
+                // Count the possessive as part of the mention when it fits.
+                const possessive = (following === "'" || following === '’')
+                    && characters[after + 1] === 's'
+                    && !WORD_CHARACTER.test(characters[after + 2] ?? afterAnchor);
+                const mentionEnd = possessive ? after + 2 : after;
+                const previous = lastMentions.get(node);
+                if (!previous) {
+                    lastMentions.set(node, { end: mentionEnd, length: after - start });
+                } else if (mentionEnd > previous.end) {
+                    previous.end = mentionEnd;
+                }
+            }
+            node = node.children.get(characters[after]);
+        }
+    }
+
+    // Expand a shared spelling to its entries once, even if it occurs many times.
+    const nearest = new Map();
+    for (const [{ spellings }, { end, length }] of lastMentions) {
+        for (const [id, alias] of spellings) {
+            const previous = nearest.get(id);
+            if (!previous || end > previous.end || (end === previous.end && length > previous.length)) {
+                nearest.set(id, { id, alias, end, length, shared: spellings.size > 1 });
+            }
+        }
+    }
+    return [...nearest.values()].map(({ id, alias, end, shared }) => ({
+        id, alias, distance: wordsAfter(wordStarts, end), shared,
+    }));
+}
+
 /**
  * Select the Story Bible and World Info context for one action.
+ * Checkpoint 7 adds World Info scanning.
  *
  * Input:
  * - `action`: 'continue' | 'rewrite' | 'expand' | 'summarize' | 'brainstorm'.
@@ -82,9 +206,9 @@ export class NotImplementedError extends Error {
  *   end of the chapter.
  * - **Window.** `windowWords` words ending at the anchor. If the chapter holds
  *   fewer words before the anchor, the window extends into the previous
- *   chapter in `chapterOrder` — only when the Bible has entries or lore is
- *   attached. If that chapter's text is missing, `needsText` names it, and the
- *   caller reads it and calls again.
+ *   chapter in `chapterOrder` when the target chapter has eligible Bible
+ *   entries or attached lore. Scan each chapter separately. If the previous
+ *   text is missing, `needsText` tells the caller to read it and rerun selection.
  * - **Distance.** The number of words between the end of a mention and the
  *   anchor. Nearest means smallest.
  * - **Matching.** NFC-normalized, case-sensitive as written in the alias, with
@@ -100,7 +224,8 @@ export class NotImplementedError extends Error {
  * - **Tiers.** Each entry appears once, in its highest tier:
  *   1. **pinned;**
  *   2. **cast** — visible `character` entries named in the window: at most
- *      `castLimit`, nearest first, ties broken by name and then id;
+ *      `castLimit`, nearest first, ties broken by name and then id. A pin among
+ *      those characters counts toward the limit and stays in the pinned tier;
  *   3. **direct** — every other visible entry named in the window, same order;
  *   4. **lore** — activated World Info: constant entries first, then the same
  *      order, with the comment and then the uid as tie-breakers;
@@ -134,8 +259,114 @@ export class NotImplementedError extends Error {
  * @param {object} input
  * @returns {object}
  */
-export function selectContext(input) {
-    throw new NotImplementedError('selectContext');
+export function selectContext({ action, chapterId, chapterOrder, texts, selection, bible, settings = {} }) {
+    const text = texts[chapterId] ?? '';
+    const selectedEnd = action === 'rewrite' || action === 'expand' ? selection?.end : undefined;
+    const offset = Math.min(text.length, Math.max(0, selectedEnd ?? text.length));
+    const chapterPositions = new Map(chapterOrder.map((id, index) => [id, index]));
+    const chapterIndex = chapterPositions.get(chapterId) ?? -1;
+    const eligible = new Map();
+    const hidden = new Map();
+
+    for (const entry of bible.entries) {
+        const reason = exclusionReason(entry, chapterPositions, chapterIndex);
+        if (reason) {
+            hidden.set(entry.id, reason);
+        } else {
+            eligible.set(entry.id, entry);
+        }
+    }
+    const excluded = [...hidden].map(([id, reason]) => ({ id, reason }));
+    excluded.sort((left, right) => compareText(left.id, right.id));
+
+    const windowWords = settings.windowWords ?? RETRIEVAL_DEFAULTS.windowWords;
+    const currentWindow = windowBefore(text, offset, windowWords);
+    const remainingWords = windowWords - currentWindow.words;
+    const previousId = remainingWords > 0 && (eligible.size || bible.lorebooks.length)
+        ? chapterOrder[chapterIndex - 1] ?? null : null;
+    const needsText = previousId && !Object.hasOwn(texts, previousId) ? previousId : null;
+
+    const matchesById = new Map();
+    let previousChapterId = null;
+    let words = currentWindow.words;
+    if (!needsText) {
+        const aliases = indexAliases(eligible.values());
+        if (previousId) {
+            const previousText = texts[previousId];
+            const previousWindow = windowBefore(previousText, previousText.length, remainingWords);
+            if (previousWindow.words > 0) {
+                previousChapterId = previousId;
+                words += previousWindow.words;
+                for (const match of scanChapter(previousText, previousWindow, aliases)) {
+                    matchesById.set(match.id, { ...match, distance: match.distance + currentWindow.words });
+                }
+            }
+        }
+        for (const match of scanChapter(text, currentWindow, aliases)) {
+            // A mention in the current chapter is nearer than one in its predecessor.
+            matchesById.set(match.id, match);
+        }
+    }
+    const matches = [...matchesById.values()];
+    const compareEntries = (left, right) => compareText(eligible.get(left).name, eligible.get(right).name)
+        || compareText(left, right);
+    const compareMatches = (left, right) => left.distance - right.distance || compareEntries(left.id, right.id);
+    matches.sort(compareMatches);
+
+    const pinned = [...eligible.values()].filter((entry) => entry.pinned).map((entry) => entry.id);
+    pinned.sort(compareEntries);
+    const pinnedIds = new Set(pinned);
+    const castLimit = settings.castLimit ?? RETRIEVAL_DEFAULTS.castLimit;
+    const cast = matches.filter(({ id }) => eligible.get(id).type === 'character')
+        .slice(0, castLimit).map(({ id }) => id).filter((id) => !pinnedIds.has(id));
+    const primary = new Set([...pinned, ...cast]);
+    const direct = matches.filter(({ id }) => !primary.has(id)).map(({ id }) => id);
+    for (const id of direct) primary.add(id);
+    const relatedMatches = new Map();
+
+    for (const { id, distance } of matches) {
+        for (const { targetId } of eligible.get(id).relationships) {
+            if (eligible.has(targetId) && !primary.has(targetId) && !relatedMatches.has(targetId)) {
+                // Matches are in nearest-first order, so the first source wins.
+                relatedMatches.set(targetId, { id: targetId, distance });
+            }
+        }
+    }
+    const related = [...relatedMatches.values()].sort(compareMatches).map(({ id }) => id);
+
+    const droppedRelationships = [];
+    const views = {};
+    for (const id of [...primary, ...related]) {
+        const { type, name, aliases, description, knowledgeNote, relationships } = eligible.get(id);
+        const visibleRelationships = [];
+        for (const { targetId, label } of relationships) {
+            const target = eligible.get(targetId);
+            if (targetId === id) {
+                droppedRelationships.push({ from: id, targetId, reason: 'self' });
+            } else if (!target) {
+                const reason = hidden.has(targetId) ? 'hidden-target' : 'missing-target';
+                droppedRelationships.push({ from: id, targetId, reason });
+            } else {
+                visibleRelationships.push({ targetId, label, targetName: target.name });
+            }
+        }
+        views[id] = { id, type, name, aliases: [...aliases], description, knowledgeNote, relationships: visibleRelationships };
+    }
+    droppedRelationships.sort((left, right) => compareText(left.from, right.from)
+        || compareText(left.targetId, right.targetId));
+
+    return {
+        empty: bible.entries.length === 0 && bible.lorebooks.length === 0,
+        anchor: { chapterId, offset },
+        window: { words, chapterIds: previousChapterId ? [chapterId, previousChapterId] : [chapterId] },
+        sources: { previousChapterId },
+        needsText,
+        tiers: { pinned, cast, direct, lore: [], related },
+        matches,
+        views,
+        excluded,
+        droppedRelationships,
+    };
 }
 
 /**

@@ -14,7 +14,18 @@ A `MODULE_TYPELESS_PACKAGE_JSON` warning on stderr is harmless: it comes from a
 `package.json` with no `"type"` above the repository (in the home directory),
 and Node re-parses the extension's ES modules correctly.
 
-## Two suites, two exit statuses
+## Checkpoint 5 verification
+
+```bash
+node --test --test-name-pattern='(^| )([A-E][0-9]+) ' tests/phase-4/retrieval.test.js
+node --test tests/phase-4/fixtures.test.js tests/phase-4/bible-model.test.js tests/phase-4/bible-store.test.js tests/phase-4/retrieval-read.test.js
+```
+
+The focused retrieval run has 33 cases. The second command runs 57 existing
+regressions and eight read-path tests with stubbed requests. The full suite
+also runs the budgeting and lore cases and exits 1 while those are pending.
+
+## Checkpoint 1 baseline
 
 | Suite | What it proves | At checkpoint 1 |
 |---|---|---|
@@ -78,24 +89,17 @@ typed `NotImplementedError`) and **unexpected** (anything else: an import error,
 a malformed fixture, an ordinary assertion failure). An error that merely calls
 itself `NotImplementedError` without the stub's message or code is unexpected.
 
-While the stub stands, a healthy run is **every failure expected, zero
-unexpected**. As checkpoints 4–6 land, expected failures turn into passes; an
-unexpected failure is always a real bug. The reporter reports only — `node
---test` still exits 1 while anything fails.
+The reporter identifies failures caused by typed stubs. After checkpoint 4
+implements part of `selectContext()`, cases for later checkpoints can also
+reach ordinary assertions. Use the focused checkpoint command above to
+verify checkpoint 5. The reporter does not change Node's exit status.
 
 ## Retiring the stub tests
 
-Two sanity tests assert that a function is still a stub. Each **must be deleted
-in the checkpoint that implements its function**, or the sanity suite fails
-the moment the real code works:
+Checkpoint 4 retired the `selectContext` stub sanity test. Checkpoint 6
+retires the remaining `fitContext` stub sanity test.
 
-| Test in `fixtures.test.js` | Retire at |
-|---|---|
-| `selectContext throws it while a stub` | checkpoint 4 |
-| `fitContext rejects with it while a stub` | checkpoint 6 |
-
-The other contract tests stay: the import without globals, the typed class,
-and the frozen defaults.
+The import without globals, typed class and frozen defaults tests stay.
 
 ## The fixture corpus — `fixtures/`
 
@@ -126,15 +130,15 @@ The Phase 7 cases stay in the corpus. Their tests are skipped with a reason and
 not counted: a flat Bible plus a one-way reveal gate cannot decide which facts
 have been superseded.
 
-## The feature tests — 41
+## The feature tests — 47
 
 | Group | Tests | Covers |
 |---|---|---|
 | A. Matching | 7 | exact name, alias + shared flag, both apostrophes, case, Mara/Marah, Tom/Tomas, NFC↔NFD |
-| B. Visibility | 6 | author-only, hidden in the reveal chapter and visible after, missing reveal chapter, relationship dropped whole, hidden never in cast, a revealed `rule` takes no cast slot |
-| C. Active cast | 6 | pronoun-only passage, limit and nearest first, ties by name then id, outside the window, characters only, deterministic and order-independent |
-| D. Window | 4 | an early selection anchors its own window, a short chapter reaches back, no reach-back when it fits, never with an empty Bible |
-| E. Relationships | 4 | one hop into `related`, dangling skipped, no second hop, a pinned-and-named entry still expands while an unnamed pin does not |
+| B. Visibility | 7 | author-only even when pinned, reveal chapter, missing reveal chapter, hidden relationship dropped whole, cast visibility, revealed `rule` outside cast, hidden aliases excluded from shared counts |
+| C. Active cast | 8 | pronoun-only passage, limit and nearest first, ties by name then id, outside the window, characters only, deterministic and order-independent, dangling relationship, pinned cast slot |
+| D. Window | 7 | selection anchor, short chapter reach-back, full window and empty Bible, Unicode cutoffs, target visibility and distance across chapters, missing versus loaded empty |
+| E. Relationships | 4 | one hop into `related`, dangling and self targets skipped, no second hop, a pinned-and-named entry still expands while an unnamed pin does not |
 | F. World Info | 7 | primary key, AND ANY, AND ALL, NOT ANY, NOT ALL, constant (first), disabled |
 | G. Budgeting | 7 | the documented small context (4,096 / 1,920 / 256, framing counted from `ACTIONS`), protected refusal naming every entry, the optional cap, whole-or-nothing, tier order, empty Bible → Phase 3 path for Continue only, empty-Bible Rewrite stays Phase 4 with prose around the selection |
 

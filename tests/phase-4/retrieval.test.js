@@ -1,15 +1,10 @@
 /**
- * Phase 4 — the FEATURE suite. 41 tests that assert the eventual behaviour of
- * retrieval.js (ARCHITECTURE.md §4, §5.2, §6 — Phase 4 plan, revision 4).
+ * Phase 4 feature fixtures for retrieval.js
+ * (ARCHITECTURE.md §4, §5.2, §6 — plan revision 4).
  *
- * At checkpoint 1 every test calls a stub that throws NotImplementedError, so
- * this file exits 1 on purpose. No test here asserts "not implemented" — that
- * contract lives in fixtures.test.js — so nothing can turn green without the
- * real code. Audit the failures with:
- *
- *   node --test --test-reporter=./tests/phase-4/reporters/stub-audit.mjs tests/phase-4/retrieval.test.js
- *
- * Phase 7 continuity cases are kept in the corpus and skipped here, not counted.
+ * See README.md for focused checkpoint runs. The full suite includes cases
+ * for later checkpoints and exits 1 while that work is pending.
+ * Phase 7 continuity cases stay skipped until Phase 7.
  */
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -85,10 +80,13 @@ describe('A. name and alias matching', () => {
 });
 
 describe('B. visibility (R1)', () => {
-    test('B1 an author-only entry is never selected, even when named', () => {
-        const result = selectContext(corpusInput({ chapter: 'ch05', settings: { windowWords: wordCount('ch05') } }));
+    test('B1 an author-only entry stays hidden even when named and pinned', () => {
+        const input = corpusInput({ chapter: 'ch05', settings: { windowWords: wordCount('ch05') } });
+        input.bible.entries.find((entry) => entry.id === E['Pale Hand']).pinned = true;
+        const result = selectContext(input);
         assert.equal(reasonFor(result, E['Pale Hand']), 'author-only');
         assert.ok(!allTiers(result).includes(E['Pale Hand']));
+        assert.ok(!matchedIds(result).includes(E['Pale Hand']));
         assert.ok(!JSON.stringify(result.views).includes('Pale Hand'));
         assert.ok(!JSON.stringify(result.views).includes(F.F03.text.slice(0, 20)));
     });
@@ -134,6 +132,16 @@ describe('B. visibility (R1)', () => {
         assert.deepEqual([...result.tiers.cast].sort(), [E.Mara, E.Tomas].sort());
         assert.ok(!result.tiers.cast.includes(F.F02.entryId));
         assert.ok(result.tiers.direct.includes(F.F02.entryId));
+    });
+
+    test('B7 a hidden entry does not make a visible alias shared', () => {
+        const entries = [
+            makeEntry({ id: ID(52), name: 'Wren', aliases: ['the Captain'] }),
+            makeEntry({ id: ID(53), name: 'Silas', aliases: ['the Captain'], aiVisible: false }),
+        ];
+        const result = selectContext(syntheticInput({ text: 'The lantern flickered as the Captain watched.', entries }));
+        assert.deepEqual(result.matches, [{ id: ID(52), alias: 'the Captain', distance: 1, shared: false }]);
+        assert.deepEqual(result.excluded, [{ id: ID(53), reason: 'author-only' }]);
     });
 });
 
@@ -187,12 +195,31 @@ describe('C. active cast (R2)', () => {
 
     test('C6 the same input gives the same result, whatever the entry order', () => {
         const input = corpusInput({ chapter: 'ch03', settings: { windowWords: wordCount('ch03') } });
+        const original = clone(input);
         const first = selectContext(input);
+        assert.deepEqual(input, original);
         const again = selectContext(clone(input));
         const shuffled = clone(input);
         shuffled.bible.entries.reverse();
         assert.deepEqual(again, first);
         assert.deepEqual(selectContext(shuffled), first);
+    });
+
+    test('C7 a missing relationship target does not displace the named source from the cast', () => {
+        const result = selectContext(syntheticInput({ text: 'Rose laughed.', entries: bible.entries }));
+        assert.ok(result.tiers.cast.includes(E.Rose));
+    });
+
+    test('C8 a named pin takes one cast slot and appears only in pinned', () => {
+        const entries = [
+            makeEntry({ id: ID(71), name: 'Rose' }),
+            makeEntry({ id: ID(72), name: 'Mara' }),
+            makeEntry({ id: ID(73), name: 'Tomas', pinned: true }),
+        ];
+        const result = selectContext(syntheticInput({ text: 'Rose saw Mara and Tomas.', entries, settings: { castLimit: 2 } }));
+        assert.deepEqual(result.tiers.pinned, [ID(73)]);
+        assert.deepEqual(result.tiers.cast, [ID(72)]);
+        assert.deepEqual(result.tiers.direct, [ID(71)]);
     });
 });
 
@@ -234,6 +261,53 @@ describe('D. window and anchoring (R2)', () => {
         assert.equal(result.sources.previousChapterId, null);
         assert.equal(result.needsText, null);
     });
+
+    test('D5 a Rewrite cutoff preserves raw offsets and real Unicode word boundaries', () => {
+        const entries = [
+            makeEntry({ id: ID(61), name: 'Élodie' }),
+            makeEntry({ id: ID(62), name: 'A' }),
+            makeEntry({ id: ID(63), name: 'Mara' }),
+        ];
+        const atCutoff = (text, end) => selectContext(syntheticInput({
+            text, entries, action: 'rewrite', selection: { start: 0, end },
+        }));
+
+        const prefix = 'E\u0301lodie left. ';
+        const decomposed = atCutoff(prefix + 'A walked in.', prefix.length);
+        assert.equal(decomposed.anchor.offset, prefix.length);
+        assert.deepEqual(matchedIds(decomposed), [ID(61)]);
+        assert.deepEqual(matchedIds(atCutoff('Marah walked in.', 4)), []);
+        assert.deepEqual(matchedIds(atCutoff('Mara\u{10400} walked in.', 5)), []);
+        assert.deepEqual(matchedIds(atCutoff('Mara, watch!', 4)), [ID(63)]);
+    });
+
+    test('D6 previous text uses target visibility, bounded distance and its own word boundaries', () => {
+        const entries = [
+            makeEntry({ id: ID(71), name: 'Old Alden' }),
+            makeEntry({ id: ID(72), name: 'Crown Oath', type: 'rule', aliases: ['Mara'], revealAfter: CH.ch08 }),
+            makeEntry({ id: ID(73), name: 'Silver Gate' }),
+            makeEntry({ id: ID(74), name: 'Wren' }),
+        ];
+        const input = corpusInput({ chapter: 'ch09', entries, settings: { windowWords: 6 } });
+        input.texts[CH.ch08] = 'Old Alden watched Mara turn Silver';
+        input.texts[CH.ch09] = 'Gate opened. Wren';
+        const result = selectContext(input);
+        assert.deepEqual(result.window, { words: 6, chapterIds: [CH.ch09, CH.ch08] });
+        assert.deepEqual(result.tiers.cast, [ID(74)]);
+        assert.deepEqual(result.tiers.direct, [ID(72)]);
+        assert.equal(result.matches.find(({ id }) => id === ID(72)).distance, 5);
+        assert.ok(!matchedIds(selectContext({ ...input, chapterId: CH.ch08 })).includes(ID(72)));
+    });
+
+    test('D7 missing text requests a read and loaded empty text contributes no source', () => {
+        const input = corpusInput({ chapter: 'ch09', settings: { windowWords: 500 } });
+        delete input.texts[CH.ch08];
+        assert.equal(selectContext(input).needsText, CH.ch08);
+        input.texts[CH.ch08] = '';
+        const result = selectContext(input);
+        assert.equal(result.needsText, null);
+        assert.equal(result.sources.previousChapterId, null);
+    });
 });
 
 describe('E. relationships', () => {
@@ -245,12 +319,17 @@ describe('E. relationships', () => {
     });
 
     test('E2 a relationship to a missing entry is skipped, not fatal (F12)', () => {
-        const result = selectContext(syntheticInput({ text: 'Rose laughed.', entries: bible.entries }));
+        const entries = clone(bible.entries);
+        entries.find((entry) => entry.id === E.Rose).relationships.push({ targetId: E.Rose, label: 'self' });
+        const result = selectContext(syntheticInput({ text: 'Rose laughed.', entries }));
         const { from, targetId } = facts.deliberate.danglingRelationship;
         assert.ok(result.droppedRelationships.some((d) =>
             d.from === from && d.targetId === targetId && d.reason === 'missing-target'));
+        assert.ok(result.droppedRelationships.some((d) =>
+            d.from === E.Rose && d.targetId === E.Rose && d.reason === 'self'));
         assert.ok(!result.tiers.related.includes(targetId));
-        assert.ok(result.tiers.cast.includes(E.Rose));
+        assert.ok(allTiers(result).includes(E.Rose));
+        assert.ok(!result.views[E.Rose].relationships.some((r) => r.targetId === targetId || r.targetId === E.Rose));
     });
 
     test('E3 there is no second hop', () => {

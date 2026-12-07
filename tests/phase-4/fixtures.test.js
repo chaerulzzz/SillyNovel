@@ -223,11 +223,6 @@ describe('the stub error contract (retrieval.js)', () => {
     // the moment the real code works: selectContext at checkpoint 4, fitContext
     // at checkpoint 6. They belong to the stub period only; the class and
     // defaults tests above and below stay.
-    test('selectContext throws it while a stub — retire at checkpoint 4', async () => {
-        const { selectContext, NotImplementedError } = await import('../../extension/lib/retrieval.js');
-        assert.throws(() => selectContext({}), NotImplementedError);
-    });
-
     test('fitContext rejects with it while a stub — retire at checkpoint 6', async () => {
         const { fitContext, NotImplementedError } = await import('../../extension/lib/retrieval.js');
         await assert.rejects(fitContext({}), NotImplementedError);
