@@ -5,13 +5,13 @@ A **Writing Workspace** for [SillyTavern](https://github.com/SillyTavern/SillyTa
 SillyNovel is **not a fork**. It is a UI extension plus a server plugin that mount into a stock, version-pinned SillyTavern container, so upstream updates stay free and this repository contains only its own code.
 
 > **Status** — The editor, autosave, draft recovery, and five writing actions
-> are working. The `phase-4-story-bible` branch is through checkpoint 5, with
-> the Story Bible editor, active cast, and bounded retrieval window in place.
-> Checkpoint 6 connects the Bible to generation.
+> are working. Phase 4 adds a per-project Story Bible with deterministic
+> retrieval, read-only project-attached World Info, and a Context Inspector
+> that explains what each prompt includes and why.
 
 ## What it does
 
-A dedicated writing screen with plain-text chapters, per-chapter notes, and a **Writing Profile** for voice, genre, point of view, tense, and style. The workspace uses SillyTavern's model connections for five writing actions. Read-only World Info integration is planned for Phase 4 checkpoint 7.
+A dedicated writing screen with plain-text chapters, per-chapter notes, and a **Writing Profile** for voice, genre, point of view, tense, and style. The workspace uses SillyTavern's model connections for five writing actions. A per-project Story Bible and attached World Info books feed established facts into each prompt, and hidden facts stay out.
 
 **Continue · Rewrite selection · Expand · Summarize · Brainstorm**
 
