@@ -6,6 +6,7 @@
  *   <canonical user root>/sillynovel/projects/<uuid>/
  *   ├── project.json          schemaVersion, id, title, revision, chapters[]
  *   ├── profile.json          the Writing Profile (Phase 3), seven string fields
+ *   ├── bible.json            the Story Bible (Phase 4): entries + attached lorebook names
  *   ├── chapters/<uuid>.md    pure prose, nothing else
  *   └── notes/<uuid>.md       per-chapter notes (Phase 3), keyed by the chapter id
  *
@@ -112,6 +113,7 @@ const chaptersDir = (root, projectId) => containedPath(root, ['projects', projec
 const projectFilePath = (root, projectId, name) => containedPath(root, ['projects', projectId, name]);
 const projectFile = (root, projectId) => projectFilePath(root, projectId, 'project.json');
 const profileFile = (root, projectId) => projectFilePath(root, projectId, 'profile.json');
+const bibleFile = (root, projectId) => projectFilePath(root, projectId, 'bible.json');
 const chapterFile = (root, projectId, chapterId) =>
     containedPath(root, ['projects', projectId, 'chapters', `${chapterId}.md`]);
 const notesDir = (root, projectId) => containedPath(root, ['projects', projectId, 'notes']);
@@ -692,5 +694,412 @@ export async function writeNotes(root, projectId, chapterId, content, expectedEt
         await atomicWrite(noteFile(root, projectId, chapterId), content);
 
         return { id: chapterId, etag: hashContent(content) };
+    });
+}
+
+/* --- the Story Bible (Phase 4 checkpoint 2) -------------------------------- */
+
+/**
+ * The write contract is ARCHITECTURE.md §9, "The Story Bible document", Phase 4
+ * plan revision 4. One document per project, so whole-document conflicts are
+ * the accepted trade for simpler storage.
+ */
+export const BIBLE_ENTRY_TYPES = ['character', 'location', 'object', 'faction', 'rule'];
+
+/** The known entry fields, in the one order they are serialized. */
+const BIBLE_ENTRY_FIELDS = [
+    'id', 'type', 'name', 'aliases', 'description', 'pinned', 'relationships',
+    'aiVisible', 'revealAfter', 'knowledgeNote',
+];
+
+/** R5 caps, all on UTF-8 bytes. */
+export const MAX_BIBLE_ENTRIES = 500;
+export const MAX_BIBLE_DESCRIPTION_BYTES = 4 * 1024;
+export const MAX_BIBLE_ALIASES = 20;
+export const MAX_BIBLE_ALIAS_BYTES = 100;
+export const MAX_BIBLE_RELATIONSHIPS = 50;
+export const MAX_BIBLE_BYTES = 1024 * 1024;
+
+/**
+ * Caps R5 did not name, added so that every string has a byte bound. Proposed
+ * with checkpoint 2.
+ */
+export const MAX_BIBLE_NAME_BYTES = 200;
+export const MAX_BIBLE_NOTE_BYTES = 4 * 1024;
+export const MAX_BIBLE_LABEL_BYTES = 100;
+export const MAX_BIBLE_LOREBOOKS = 50;
+export const MAX_BIBLE_LOREBOOK_NAME_BYTES = 200;
+
+const bytes = (value) => Buffer.byteLength(value, 'utf8');
+const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+export function defaultBible() {
+    return { schemaVersion: SCHEMA_VERSION, lorebooks: [], entries: [] };
+}
+
+/** One entry, known fields first in their fixed order, then unknown keys as found. */
+function orderEntry(entry) {
+    const ordered = {};
+    for (const field of BIBLE_ENTRY_FIELDS) {
+        ordered[field] = entry[field];
+    }
+    for (const [key, value] of Object.entries(entry)) {
+        if (!(key in ordered)) {
+            ordered[key] = value;
+        }
+    }
+    return ordered;
+}
+
+/**
+ * The one serialization: schemaVersion, lorebooks, entries (known fields in a
+ * fixed order), then unknown top-level keys as found. The guarantee is
+ * "identical serialized bytes produce the same ETag". The fixed order makes
+ * ordinary saves byte-stable, but it does not canonicalize arbitrary nested
+ * unknown JSON, whose key order is preserved as received.
+ */
+export function serializeBible(bible) {
+    const ordered = {
+        schemaVersion: SCHEMA_VERSION,
+        lorebooks: bible.lorebooks,
+        entries: bible.entries.map(orderEntry),
+    };
+    for (const [key, value] of Object.entries(bible)) {
+        if (!(key in ordered)) {
+            ordered[key] = value;
+        }
+    }
+    return JSON.stringify(ordered, null, 2);
+}
+
+/**
+ * Parse STORED bytes, and refuse anything that is not a well-formed v1 Bible.
+ *
+ * ⚠️ Only an ABSENT file reads as the default (readBibleBytes). Malformed JSON,
+ * a different schemaVersion, or a stored entry with a malformed visibility
+ * field is an explicit error, on read AND on write. It is never coerced into an
+ * empty or default-visible Bible: a corrupted `aiVisible` read as "visible"
+ * would leak the very secret it protected. The write path parses before
+ * writing, so a corrupt file is never overwritten either.
+ *
+ * Stored relationship TARGETS are not checked here. A dangling target in a
+ * hand-edited file is something retrieval skips by design (ARCHITECTURE.md §4),
+ * not corruption.
+ */
+function parseBible(raw) {
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        throw new RequestError(500, 'corrupt bible');
+    }
+    if (!isPlainObject(parsed)) {
+        throw new RequestError(500, 'corrupt bible');
+    }
+    if (parsed.schemaVersion !== SCHEMA_VERSION) {
+        throw new RequestError(500, 'unsupported bible schema');
+    }
+    if (!Array.isArray(parsed.lorebooks) || !parsed.lorebooks.every((name) => typeof name === 'string')) {
+        throw new RequestError(500, 'corrupt bible');
+    }
+    if (!Array.isArray(parsed.entries)) {
+        throw new RequestError(500, 'corrupt bible');
+    }
+
+    const ids = new Set();
+    for (const entry of parsed.entries) {
+        const valid = isPlainObject(entry)
+            && isUuid(entry.id) && !ids.has(entry.id)
+            && BIBLE_ENTRY_TYPES.includes(entry.type)
+            && typeof entry.name === 'string'
+            && Array.isArray(entry.aliases) && entry.aliases.every((alias) => typeof alias === 'string')
+            && typeof entry.description === 'string'
+            && typeof entry.pinned === 'boolean'
+            && Array.isArray(entry.relationships)
+            && entry.relationships.every((r) => isPlainObject(r) && isUuid(r.targetId) && typeof r.label === 'string')
+            && typeof entry.aiVisible === 'boolean'
+            && (entry.revealAfter === null || isUuid(entry.revealAfter))
+            && typeof entry.knowledgeNote === 'string';
+        if (!valid) {
+            throw new RequestError(500, 'corrupt bible');
+        }
+        ids.add(entry.id);
+    }
+
+    return parsed;
+}
+
+/**
+ * The bytes the Bible's revision is computed from. Same discipline as
+ * readProfileBytes: an absent file is the ordinary first run and reads as the
+ * canonical default (one digest for every Bible-less project); a symlink or
+ * non-file at the leaf is 404, never read through and never written over.
+ */
+async function readBibleBytes(root, projectId) {
+    const target = bibleFile(root, projectId);
+    let stats;
+
+    try {
+        stats = await fs.lstat(target);
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            return serializeBible(defaultBible());
+        }
+        throw error;
+    }
+
+    if (!stats.isFile()) {
+        throw new RequestError(404, 'not found');
+    }
+
+    return fs.readFile(target, 'utf8');
+}
+
+/** Read the Story Bible. Absent → 200 with the default; 404 means the project is missing or tampered. */
+export async function readBible(root, projectId) {
+    requireUuid(projectId);
+
+    if (!(await loadProject(root, projectId))) {
+        throw new RequestError(404, 'not found');
+    }
+    await assertProjectAncestryReal(root, projectId);
+
+    const raw = await readBibleBytes(root, projectId);
+
+    return { bible: parseBible(raw), etag: hashContent(raw) };
+}
+
+function requireString(value, cap, field) {
+    if (typeof value !== 'string') {
+        throw new RequestError(400, `invalid ${field}`);
+    }
+    if (bytes(value) > cap) {
+        throw new RequestError(413, `${field} too large`);
+    }
+    return value;
+}
+
+/**
+ * Validate one entry's known fields and return them normalized.
+ *
+ * ⚠️ Every known field is REQUIRED — nothing defaults. A visibility field that
+ * silently defaulted to "visible" would turn a client bug into a leaked
+ * secret, so a missing `aiVisible` or `revealAfter` is a 400, not a reveal.
+ * The id alone may be absent: that is how a new entry is sent.
+ */
+function normalizeEntry(entry) {
+    if (!isPlainObject(entry)) {
+        throw new RequestError(400, 'invalid entry');
+    }
+    if ('id' in entry && !isUuid(entry.id)) {
+        throw new RequestError(400, 'invalid entry id');
+    }
+    if (!BIBLE_ENTRY_TYPES.includes(entry.type)) {
+        throw new RequestError(400, 'invalid entry type');
+    }
+
+    const name = requireString(entry.name, MAX_BIBLE_NAME_BYTES, 'entry name');
+    if (name.trim() === '') {
+        // An unnamed entry can never be matched; the editor keeps one local
+        // until it has a name, so the server never stores it.
+        throw new RequestError(400, 'invalid entry name');
+    }
+    const description = requireString(entry.description, MAX_BIBLE_DESCRIPTION_BYTES, 'description');
+    const knowledgeNote = requireString(entry.knowledgeNote, MAX_BIBLE_NOTE_BYTES, 'knowledge note');
+
+    if (typeof entry.pinned !== 'boolean') {
+        throw new RequestError(400, 'invalid pinned');
+    }
+    if (typeof entry.aiVisible !== 'boolean') {
+        throw new RequestError(400, 'invalid aiVisible');
+    }
+    if (entry.revealAfter !== null && !isUuid(entry.revealAfter)) {
+        // Format only. A well-formed id naming no chapter is accepted: retrieval
+        // fails closed on it (hidden), and Phase 5's chapter delete creates
+        // exactly that state anyway.
+        throw new RequestError(400, 'invalid revealAfter');
+    }
+
+    if (!Array.isArray(entry.aliases)) {
+        throw new RequestError(400, 'invalid aliases');
+    }
+    if (entry.aliases.length > MAX_BIBLE_ALIASES) {
+        throw new RequestError(413, 'too many aliases');
+    }
+    const aliases = [];
+    for (const alias of entry.aliases) {
+        requireString(alias, MAX_BIBLE_ALIAS_BYTES, 'alias');
+        if (alias.trim() === '') {
+            throw new RequestError(400, 'invalid alias');
+        }
+        // De-duplicated within the entry, exact match, first occurrence kept.
+        // Shared ACROSS entries is allowed (ARCHITECTURE.md §6 relies on it).
+        if (!aliases.includes(alias)) {
+            aliases.push(alias);
+        }
+    }
+
+    if (!Array.isArray(entry.relationships)) {
+        throw new RequestError(400, 'invalid relationships');
+    }
+    if (entry.relationships.length > MAX_BIBLE_RELATIONSHIPS) {
+        throw new RequestError(413, 'too many relationships');
+    }
+    const relationships = entry.relationships.map((relationship) => {
+        if (!isPlainObject(relationship) || !isUuid(relationship.targetId)) {
+            throw new RequestError(400, 'invalid relationship');
+        }
+        return {
+            targetId: relationship.targetId,
+            label: requireString(relationship.label, MAX_BIBLE_LABEL_BYTES, 'relationship label'),
+        };
+    });
+
+    return {
+        type: entry.type, name, aliases, description, pinned: entry.pinned, relationships,
+        aiVisible: entry.aiVisible, revealAfter: entry.revealAfter, knowledgeNote,
+    };
+}
+
+/** Shape and caps that need no stored state, so they are checked outside the lock. */
+function validateBibleBody(body) {
+    if (!isPlainObject(body)) {
+        throw new RequestError(400, 'bible must be an object');
+    }
+    if ('schemaVersion' in body && body.schemaVersion !== SCHEMA_VERSION) {
+        throw new RequestError(400, 'unsupported schema version');
+    }
+    // Both arrays are REQUIRED. An omitted `entries` must never read as "delete
+    // every entry".
+    if (!Array.isArray(body.entries)) {
+        throw new RequestError(400, 'invalid entries');
+    }
+    if (!Array.isArray(body.lorebooks)) {
+        throw new RequestError(400, 'invalid lorebooks');
+    }
+    if (body.entries.length > MAX_BIBLE_ENTRIES) {
+        throw new RequestError(413, 'too many entries');
+    }
+    if (body.lorebooks.length > MAX_BIBLE_LOREBOOKS) {
+        throw new RequestError(413, 'too many lorebooks');
+    }
+
+    const lorebooks = [];
+    for (const name of body.lorebooks) {
+        requireString(name, MAX_BIBLE_LOREBOOK_NAME_BYTES, 'lorebook name');
+        if (name.trim() === '') {
+            throw new RequestError(400, 'invalid lorebook name');
+        }
+        if (!lorebooks.includes(name)) {
+            lorebooks.push(name);
+        }
+    }
+
+    const seen = new Set();
+    const entries = body.entries.map((entry) => {
+        const known = normalizeEntry(entry);
+        if ('id' in entry) {
+            if (seen.has(entry.id)) {
+                throw new RequestError(400, 'duplicate entry id');
+            }
+            seen.add(entry.id);
+        }
+        return { raw: entry, known };
+    });
+
+    return { lorebooks, entries };
+}
+
+/**
+ * Replace the Story Bible, as a compare-and-swap against the bytes on disk.
+ *
+ * ⚠️ Everything that depends on STORED state runs inside the
+ * `project:<id>` lock, in this order:
+ * 1. read the bytes;
+ * 2. compare the If-Match;
+ * 3. parse and validate the stored document;
+ * 4. check ids against it;
+ * 5. merge unknown fields;
+ * 6. check relationship targets against the resulting set;
+ * 7. serialize;
+ * 8. enforce the 1 MiB cap on the FINAL bytes — preserved unknown fields and
+ *    newly assigned ids included;
+ * 9. write.
+ *
+ * Only shape, type and per-field byte checks run before the lock.
+ *
+ * - **Ids are server-generated.** A new entry is sent without `id` and is
+ *   assigned a UUIDv4 here. An `id` that is not already stored is a 400, so a
+ *   client cannot mint one.
+ * - **The response lists entries in REQUEST order**, which is what the client's
+ *   snapshot reconciliation relies on.
+ * - **Deletion** is omission: an entry left out is gone, unknown fields and all.
+ * - **Relationships** must target an id in the RESULTING document, and never
+ *   the entry itself. So a client removes relationships to an entry it deletes,
+ *   in the same save. A brand-new entry has no id yet and cannot be a target —
+ *   the v1 restriction.
+ * - **Unknown fields** are preserved per entry, by id (stored, then body, then
+ *   the normalized known fields), and at the top level. The profile's
+ *   top-level merge alone would drop unknown keys inside a replaced array.
+ */
+export async function writeBible(root, projectId, body, expectedEtag) {
+    requireUuid(projectId);
+    const validated = validateBibleBody(body);
+
+    return withLock(`project:${projectId}`, async () => {
+        if (!(await loadProject(root, projectId))) {
+            throw new RequestError(404, 'not found');
+        }
+        await assertProjectAncestryReal(root, projectId);
+
+        const raw = await readBibleBytes(root, projectId);
+
+        if (hashContent(raw) !== expectedEtag) {
+            throw new RequestError(412, 'revision mismatch');
+        }
+
+        const existing = parseBible(raw);
+        const stored = new Map(existing.entries
+            .filter((entry) => isPlainObject(entry) && isUuid(entry.id))
+            .map((entry) => [entry.id, entry]));
+
+        const entries = validated.entries.map(({ raw: sent, known }) => {
+            if ('id' in sent) {
+                if (!stored.has(sent.id)) {
+                    throw new RequestError(400, 'unknown entry id');
+                }
+                return { ...stored.get(sent.id), ...sent, ...known, id: sent.id };
+            }
+            let id = randomUUID();
+            while (stored.has(id)) {
+                id = randomUUID();
+            }
+            return { ...sent, ...known, id };
+        });
+
+        const resulting = new Set(entries.map((entry) => entry.id));
+        for (const entry of entries) {
+            for (const relationship of entry.relationships) {
+                if (relationship.targetId === entry.id) {
+                    throw new RequestError(400, 'self relationship');
+                }
+                if (!resulting.has(relationship.targetId)) {
+                    throw new RequestError(400, 'invalid relationship target');
+                }
+            }
+        }
+
+        const merged = {
+            ...existing, ...body, schemaVersion: SCHEMA_VERSION, lorebooks: validated.lorebooks, entries,
+        };
+        const serialized = serializeBible(merged);
+
+        if (bytes(serialized) > MAX_BIBLE_BYTES) {
+            throw new RequestError(413, 'bible too large');
+        }
+
+        await atomicWrite(bibleFile(root, projectId), serialized);
+
+        return { bible: parseBible(serialized), etag: hashContent(serialized) };
     });
 }

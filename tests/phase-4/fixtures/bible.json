@@ -1,0 +1,213 @@
+{
+  "schemaVersion": 1,
+  "lorebooks": ["Greywater Lore"],
+  "entries": [
+    {
+      "id": "cf79e108-f3c3-4e9a-a142-ccc49ab1ed55",
+      "type": "character",
+      "name": "Mara",
+      "aliases": ["the Captain"],
+      "description": "Captain of the River Watch in Greywater for six years. Steady, private, slow to ask questions she suspects the answer to.",
+      "pinned": false,
+      "relationships": [
+        { "targetId": "fc3b9b6b-339b-483d-8146-0e532a791d92", "label": "trusts" },
+        { "targetId": "25c5aa70-518a-41df-bdd6-a3c25eea5181", "label": "hunted by" }
+      ],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "af0b9523-130b-4261-b385-7db5570f1c10",
+      "type": "rule",
+      "name": "Mara: true identity",
+      "aliases": ["Mara"],
+      "description": "Mara is the daughter of the queen who vanished in the flood, carried out of the palace by Alden and raised under another name. She is the rightful heir to the crown.",
+      "pinned": false,
+      "relationships": [
+        { "targetId": "cf79e108-f3c3-4e9a-a142-ccc49ab1ed55", "label": "concerns" }
+      ],
+      "aiVisible": true,
+      "revealAfter": "232b6355-cc34-440d-8162-0e79c6cd4b1d",
+      "knowledgeNote": "Alden knew all along. Tomas learns it in chapter 8; Mara learns it from him in chapter 9."
+    },
+    {
+      "id": "fc3b9b6b-339b-483d-8146-0e532a791d92",
+      "type": "character",
+      "name": "Tomas",
+      "aliases": ["the ferryman"],
+      "description": "The Greywater ferryman. Makes the first crossing every morning whether or not anyone has paid. Overlooked, and knows it.",
+      "pinned": false,
+      "relationships": [
+        { "targetId": "cf79e108-f3c3-4e9a-a142-ccc49ab1ed55", "label": "ferries for" }
+      ],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "80a03ad6-4188-44a1-9338-dbde2ed76eea",
+      "type": "character",
+      "name": "Marah",
+      "aliases": [],
+      "description": "Innkeeper. Tells strangers nothing on principle and tells Rose everything for free.",
+      "pinned": false,
+      "relationships": [
+        { "targetId": "36482255-9a7e-4427-8273-b5747f172c0d", "label": "keeps" }
+      ],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "aa57dbb8-d4d5-479d-b2a2-9471cda398aa",
+      "type": "character",
+      "name": "Rose",
+      "aliases": [],
+      "description": "A river smuggler who comes to the Watch of her own accord when she has something worth selling.",
+      "pinned": false,
+      "relationships": [
+        { "targetId": "963baa56-34e0-4f86-9c3a-b75230b7f372", "label": "owes money to" }
+      ],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "3346788f-cf5d-40f2-afe2-9ac93de6e493",
+      "type": "character",
+      "name": "Élodie",
+      "aliases": [],
+      "description": "The healer from the hill road. Always has the news, and a jar for everything.",
+      "pinned": false,
+      "relationships": [],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "27aa2d12-d039-4bb5-a0dc-797177232fa3",
+      "type": "character",
+      "name": "Tom Alden",
+      "aliases": ["Tom"],
+      "description": "Old Alden's grandson. Shouts for the dog every morning.",
+      "pinned": false,
+      "relationships": [
+        { "targetId": "4107ac7e-a006-4561-935d-6f941589d7ee", "label": "grandson of" }
+      ],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "4107ac7e-a006-4561-935d-6f941589d7ee",
+      "type": "character",
+      "name": "Old Alden",
+      "aliases": ["Alden"],
+      "description": "Lives in the house above the orchard. Showed Mara the hidden stair and gave her the key.",
+      "pinned": false,
+      "relationships": [],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": "Knows who Mara really is and has never told her."
+    },
+    {
+      "id": "25c5aa70-518a-41df-bdd6-a3c25eea5181",
+      "type": "faction",
+      "name": "Pale Hand",
+      "aliases": [],
+      "description": "A sworn society marked by a white open palm inked inside the wrist. Bound by the Flood Oath to recover the crown.",
+      "pinned": false,
+      "relationships": [],
+      "aiVisible": false,
+      "revealAfter": null,
+      "knowledgeNote": "Author only: Captain Voss has been paid to look away."
+    },
+    {
+      "id": "9a4dcfd4-084d-4807-a76f-67e94ae7e65d",
+      "type": "location",
+      "name": "Greywater",
+      "aliases": [],
+      "description": "A river town built where the river meets the sea. Flooded twenty years ago; it still dreams of drowning.",
+      "pinned": true,
+      "relationships": [],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "1e4b423d-7cb5-4bbb-b2a4-77d1d7008e4b",
+      "type": "location",
+      "name": "Greywater Bell Tower",
+      "aliases": ["bell tower"],
+      "description": "Holds a cracked bell unrung since the flood. Behind the bell a hidden stair of three hundred and eighty steps runs down under the river to a locked door.",
+      "pinned": false,
+      "relationships": [],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "36482255-9a7e-4427-8273-b5747f172c0d",
+      "type": "location",
+      "name": "Drowned Lantern",
+      "aliases": ["the Lantern"],
+      "description": "Marah's inn on the quay.",
+      "pinned": false,
+      "relationships": [
+        { "targetId": "5275338c-e890-4c3b-aa5d-73521c9f08ea", "label": "patrolled by" }
+      ],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "037e65a7-2a60-4f36-988e-cb755967cb2a",
+      "type": "object",
+      "name": "Alden key",
+      "aliases": [],
+      "description": "An iron key with a bow shaped like a closed eye. Always cold. Opens the door at the bottom of the hidden stair.",
+      "pinned": false,
+      "relationships": [],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "73d86efb-9b97-41b3-bfab-949274600b9c",
+      "type": "character",
+      "name": "Captain Voss",
+      "aliases": ["Voss", "the Captain"],
+      "description": "Commands the harbour garrison. Careful in speech and careful in loyalties.",
+      "pinned": false,
+      "relationships": [],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    },
+    {
+      "id": "16c6ee1b-8a93-45ed-8e2b-cf748bf00a4b",
+      "type": "rule",
+      "name": "Flood Oath",
+      "aliases": [],
+      "description": "An oath to return the crown to the throne or bury it with whoever holds it.",
+      "pinned": false,
+      "relationships": [],
+      "aiVisible": true,
+      "revealAfter": "843cac4a-4506-4dbc-9832-b99fb5c6f32d",
+      "knowledgeNote": ""
+    },
+    {
+      "id": "5275338c-e890-4c3b-aa5d-73521c9f08ea",
+      "type": "faction",
+      "name": "River Watch",
+      "aliases": [],
+      "description": "Greywater's town watch, commanded by Mara.",
+      "pinned": false,
+      "relationships": [],
+      "aiVisible": true,
+      "revealAfter": null,
+      "knowledgeNote": ""
+    }
+  ]
+}

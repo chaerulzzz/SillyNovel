@@ -50,7 +50,7 @@ function probeContextApis(context) {
         // CSRF token this returns, and AGENTS.md forbids hand-assembling it.
         'getRequestHeaders',
     ];
-    const semiPrivate = ['getWorldInfoPrompt'];
+    const semiPrivate = ['getWorldInfoPrompt', 'loadWorldInfo', 'getWorldInfoNames', 'getChatCompletionModel'];
 
     const check = (names) => Object.fromEntries(
         names.map((name) => [name, typeof context?.[name] === 'function']),

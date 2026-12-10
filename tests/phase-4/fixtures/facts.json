@@ -1,0 +1,29 @@
+{
+  "note": "Hand-labelled fact table over the Greywater corpus. phase 4 = asserted now (visibility, aliases, cast, relationships, budgeting); phase 7 = temporal continuity, kept in the corpus but its assertions are skipped until Phase 7.",
+  "deliberate": {
+    "danglingRelationship": {
+      "from": "aa57dbb8-d4d5-479d-b2a2-9471cda398aa",
+      "targetId": "963baa56-34e0-4f86-9c3a-b75230b7f372",
+      "why": "Rose's relationship points at an entry that does not exist, to prove retrieval skips it without failing."
+    },
+    "missingRevealChapter": {
+      "entryId": "16c6ee1b-8a93-45ed-8e2b-cf748bf00a4b",
+      "chapterId": "843cac4a-4506-4dbc-9832-b99fb5c6f32d",
+      "why": "The Flood Oath's reveal chapter does not exist, to prove visibility fails closed."
+    }
+  },
+  "facts": [
+    { "id": "F01", "phase": 4, "visibility": "visible", "entryId": "cf79e108-f3c3-4e9a-a142-ccc49ab1ed55", "established": "ch01", "text": "Mara is captain of the River Watch." },
+    { "id": "F02", "phase": 4, "visibility": "reveal-after", "entryId": "af0b9523-130b-4261-b385-7db5570f1c10", "established": "ch08", "revealAfter": "ch08", "text": "Mara is the missing queen's daughter. Hidden throughout chapter 8; available starting in chapter 9." },
+    { "id": "F03", "phase": 4, "visibility": "author-only", "entryId": "25c5aa70-518a-41df-bdd6-a3c25eea5181", "established": "ch05", "text": "The Pale Hand marks its members with a white palm; Voss has been paid to look away." },
+    { "id": "F04", "phase": 4, "visibility": "visible", "entryId": "1e4b423d-7cb5-4bbb-b2a4-77d1d7008e4b", "established": "ch01", "mattersIn": "ch10", "text": "The bell tower hides a stair down under the river — established in chapter 1, decisive in chapter 10." },
+    { "id": "F05", "phase": 4, "visibility": "reveal-missing", "entryId": "16c6ee1b-8a93-45ed-8e2b-cf748bf00a4b", "established": "ch10", "text": "The Flood Oath binds the crown's keepers. Its reveal chapter is missing, so it stays hidden." },
+    { "id": "F06", "phase": 4, "visibility": "visible", "entryId": "80a03ad6-4188-44a1-9338-dbde2ed76eea", "established": "ch02", "text": "Marah keeps the Drowned Lantern (one hop); the Lantern is patrolled by the River Watch (a second hop, never followed)." },
+    { "id": "F07", "phase": 4, "visibility": "visible", "entryId": "73d86efb-9b97-41b3-bfab-949274600b9c", "established": "ch05", "text": "Captain Voss shares the alias 'the Captain' with Mara." },
+    { "id": "F08", "phase": 7, "visibility": "visible", "entryId": "037e65a7-2a60-4f36-988e-cb755967cb2a", "established": "ch01", "changes": ["ch04", "ch10"], "text": "The Alden key: Mara holds it (ch01), gives it to Tomas (ch04), and he drops it down the stair (ch10)." },
+    { "id": "F09", "phase": 7, "visibility": "visible", "entryId": "cf79e108-f3c3-4e9a-a142-ccc49ab1ed55", "established": "ch05", "changes": ["ch07"], "text": "Mara's arm is broken (ch05) and healed by the new moon (ch07)." },
+    { "id": "F10", "phase": 7, "visibility": "visible", "entryId": "4107ac7e-a006-4561-935d-6f941589d7ee", "established": "ch01", "changes": ["ch08"], "text": "Old Alden is alive until he dies in his sleep (ch08)." },
+    { "id": "F11", "phase": 7, "visibility": "visible", "entryId": "36482255-9a7e-4427-8273-b5747f172c0d", "established": "ch02", "changes": ["ch07"], "text": "Retcon: the inn is the Drowned Lantern (ch02) and is renamed the Lantern and Oar (ch07)." },
+    { "id": "F12", "phase": 4, "visibility": "visible", "entryId": "aa57dbb8-d4d5-479d-b2a2-9471cda398aa", "established": "ch03", "text": "Rose owes money to someone the Bible does not contain (deliberate dangling relationship)." }
+  ]
+}

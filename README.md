@@ -4,11 +4,14 @@ A **Writing Workspace** for [SillyTavern](https://github.com/SillyTavern/SillyTa
 
 SillyNovel is **not a fork**. It is a UI extension plus a server plugin that mount into a stock, version-pinned SillyTavern container, so upstream updates stay free and this repository contains only its own code.
 
-> **Status: foundations complete, no writing features yet.** SillyTavern runs in a pinned, loopback-only container with the extension and plugin mounted, and an integration spike has verified per-user storage isolation, CSRF behaviour, atomic writes, and the generation APIs. The writing workspace itself is next.
+> **Status** — The editor, autosave, draft recovery, and five writing actions
+> are working. Phase 4 adds a per-project Story Bible with deterministic
+> retrieval, read-only project-attached World Info, and a Context Inspector
+> that explains what each prompt includes and why.
 
 ## What it does
 
-A dedicated writing screen with plain-text chapters, driven by a **Writing Profile** (narrative voice, genre, POV, tense, style instructions, prose examples, rules) rather than a character card. It reuses SillyTavern's model connections and World Info/lorebooks, and adds these actions:
+A dedicated writing screen with plain-text chapters, per-chapter notes, and a **Writing Profile** for voice, genre, point of view, tense, and style. The workspace uses SillyTavern's model connections for five writing actions. A per-project Story Bible and attached World Info books feed established facts into each prompt, and hidden facts stay out.
 
 **Continue · Rewrite selection · Expand · Summarize · Brainstorm**
 

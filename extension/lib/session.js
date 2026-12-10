@@ -12,6 +12,7 @@
 
 import * as api from './api.js';
 import * as recovery from './recovery.js';
+import { selectContext } from './retrieval.js';
 
 const SETTINGS_KEY = 'sillynovel';
 
@@ -33,7 +34,7 @@ const SETTINGS_KEY = 'sillynovel';
  * recovery copy: the draft store is keyed by chapter alone, so a notes write
  * there would overwrite the chapter's record.
  *
- * @type {{project: {id: string, title: string, chapters: Array<{id: string, title: string}>}, chapter: {id: string, title: string}, content: string, etag: string, profile: {data: object, etag: string}, notes: {content: string, etag: string}}|null}
+ * @type {{project: {id: string, title: string, chapters: Array<{id: string, title: string}>}, chapter: {id: string, title: string}, content: string, etag: string, profile: {data: object, etag: string}, bible: {data: object|null, etag: string|null, readError?: string}, notes: {content: string, etag: string}}|null}
  */
 let current = null;
 
@@ -82,6 +83,7 @@ let pendingChapterId = null;
  * rather than whichever response happens to land last.
  */
 let openToken = 0;
+let pendingNavigation = null;
 
 /**
  * Bumped whenever `current` is replaced or discarded.
@@ -152,6 +154,39 @@ let profileSaveInFlight = null;
  * @type {{projectId: string, reason: 'conflict'}|null}
  */
 let profileHalt = null;
+
+/**
+ * The in-flight Story Bible save, or null. One document per project, so
+ * single-flight like the profile.
+ *
+ * @type {Promise<object|null>|null}
+ */
+let bibleSaveInFlight = null;
+
+/**
+ * Why the Bible has stopped saving, or null. Project-scoped and independent of
+ * every other document: a Bible conflict must not stop the chapter saving.
+ *
+ * - `conflict` (412): stays through edits. Only a Reload clears it.
+ * - `rejected` (400/413): the next edit clears it, since only an edit can fix it.
+ * - `corrupt` (the stored file went bad after opening): stays through edits. Only
+ *   a Reload that returns a usable document and etag clears it.
+ *
+ * @type {{projectId: string, reason: 'conflict'|'rejected'|'corrupt'}|null}
+ */
+let bibleHalt = null;
+
+/**
+ * The save sequence still running after a panel close, or null. A reopen waits
+ * for it before reading, or it would capture a revision the sequence is about to
+ * invalidate.
+ *
+ * @type {Promise<void>|null}
+ */
+let bibleCloseDrain = null;
+
+/** Why the last close could not save everything, to report on the next open. */
+let bibleCloseFailure = null;
 
 /**
  * In-flight notes saves, keyed by chapter id — per chapter like saveInFlight,
@@ -262,14 +297,13 @@ async function resolve() {
         project.chapters = [...(Array.isArray(project.chapters) ? project.chapters : []), chapter];
     }
 
-    await settlePendingSave(chapter.id);
     await settlePendingNotesSave(chapter.id);
 
     // The notes are a second document per chapter and read beside it; a failed
     // notes read aborts the open like any other read — without an etag no save
     // is possible.
     const [loaded, loadedNotes] = await Promise.all([
-        api.getChapter(project.id, chapter.id),
+        readChapterAfterSaves(project.id, chapter.id),
         api.getNotes(project.id, chapter.id),
     ]);
 
@@ -281,6 +315,8 @@ async function resolve() {
     // whose message already says to restart.
     await settlePendingProfileSave();
     const loadedProfile = await api.getProfile(project.id);
+    await settlePendingBibleSave();
+    const bible = await readBibleForOpen(project.id);
 
     current = {
         project,
@@ -288,6 +324,7 @@ async function resolve() {
         content: loaded.content,
         etag: loaded.etag,
         profile: { data: loadedProfile.profile, etag: loadedProfile.etag },
+        bible,
         notes: { content: loadedNotes.content, etag: loadedNotes.etag },
     };
 
@@ -339,8 +376,11 @@ export function resolveWorkspace() {
  *   fresh one, which is what a direct nav click wants
  * @returns {Promise<object|null>} the workspace, or null if superseded
  */
-export async function openChapter(chapterId, token = ++openToken) {
-    if (!current) {
+export async function openChapter(chapterId, token) {
+    if (token === undefined) {
+        return withChapterNavigation((reservedToken) => openChapter(chapterId, reservedToken));
+    }
+    if (!current || token !== openToken) {
         return null;
     }
 
@@ -348,12 +388,12 @@ export async function openChapter(chapterId, token = ++openToken) {
     let loaded;
     let loadedNotes;
 
-    await settlePendingSave(chapterId);
     await settlePendingNotesSave(chapterId);
+    if (token !== openToken) return null;
 
     try {
         [loaded, loadedNotes] = await Promise.all([
-            api.getChapter(projectId, chapterId),
+            readChapterAfterSaves(projectId, chapterId, () => token === openToken),
             api.getNotes(projectId, chapterId),
         ]);
     } catch (error) {
@@ -367,6 +407,11 @@ export async function openChapter(chapterId, token = ++openToken) {
     if (token !== openToken || !current || current.project.id !== projectId) {
         return null;
     }
+
+    // IndexedDB can also yield to a newer navigation. Commit the chapter and
+    // its recovery offer together once both are ready.
+    const offer = await evaluateOffer(projectId, chapterId, loaded.content, loaded.etag);
+    if (token !== openToken || !current || current.project.id !== projectId) return null;
 
     // getChapter returns {id, content, etag} and no title, so the title comes
     // from the project's own listing.
@@ -382,10 +427,7 @@ export async function openChapter(chapterId, token = ++openToken) {
     halted = null;
     notesHalt = null;
 
-    // ⚠️ Only now, past the token and generation gate above. Evaluating on the
-    // raw read would let a SUPERSEDED read for chapter A raise a banner over
-    // chapter B — the offer belongs to whichever chapter actually installed.
-    pendingOffer = await evaluateOffer(projectId, chapterId, loaded.content, loaded.etag);
+    pendingOffer = offer;
 
     remember(projectId, chapterId);
 
@@ -399,10 +441,11 @@ export async function openChapter(chapterId, token = ++openToken) {
  * @returns {Promise<object|null>}
  */
 async function add(token) {
-    if (!current) {
+    if (!current || token !== openToken) {
         return null;
     }
 
+    const workspace = current;
     const projectId = current.project.id;
     let chapterId = pendingChapterId;
 
@@ -413,7 +456,7 @@ async function add(token) {
         // If the workspace went away mid-create, do NOT record the id: it would
         // outlive the state it describes. The chapter exists and the next
         // resolve() will list it, which is all the id was for.
-        if (!current || current.project.id !== projectId) {
+        if (current !== workspace) {
             return null;
         }
 
@@ -423,7 +466,7 @@ async function add(token) {
 
     const project = await api.getProject(projectId);
 
-    if (!current || current.project.id !== projectId) {
+    if (current !== workspace) {
         return null;
     }
 
@@ -438,7 +481,7 @@ async function add(token) {
 
     // Reached only when the open succeeded or was superseded; both mean the
     // chapter is on the server and in the listing, so the gap is closed.
-    pendingChapterId = null;
+    if (current === workspace && pendingChapterId === chapterId) pendingChapterId = null;
 
     return opened;
 }
@@ -447,25 +490,50 @@ async function add(token) {
  * Add a chapter to the open project.
  *
  * Single-flight, because a duplicate here cannot be undone before Phase 5 adds
- * deletion. The token is reserved HERE, at the click, so that if the author
+ * deletion. The view reserves the token before flushing, so that if the author
  * navigates elsewhere while this is in flight the nav click is the later intent
  * and wins: the chapter is still created and listed, it just does not yank the
  * author off the chapter they chose.
  *
  * @returns {Promise<object|null>}
  */
-export function addChapter() {
+export function addChapter(token) {
     if (addInFlight) {
         return addInFlight;
     }
 
-    const token = ++openToken;
+    if (token === undefined) {
+        return withChapterNavigation((reservedToken) => addChapter(reservedToken));
+    }
 
     addInFlight = add(token).finally(() => {
         addInFlight = null;
     });
 
     return addInFlight;
+}
+
+/** Reserve intent before the view starts flushing its per-document savers. */
+export async function withChapterNavigation(navigate) {
+    const token = ++openToken;
+    pendingNavigation = token;
+    try {
+        const result = await navigate(token, () => token === openToken);
+        return token === openToken ? result : null;
+    } catch (error) {
+        if (token !== openToken) return null;
+        throw error;
+    } finally {
+        if (pendingNavigation === token) pendingNavigation = null;
+    }
+}
+
+export function isChapterNavigationPending() {
+    return pendingNavigation !== null;
+}
+
+export function getChapterNavigationToken() {
+    return openToken;
 }
 
 /**
@@ -481,20 +549,88 @@ export function addChapter() {
  * The save's own outcome is irrelevant here: whether it succeeded or failed,
  * the read that follows is what establishes the revision we go on to use.
  *
+ * @param {string} projectId
  * @param {string} chapterId
+ * @param {() => boolean} isCurrent
  */
-async function settlePendingSave(chapterId) {
-    const running = saveInFlight.get(chapterId);
-
-    if (!running) {
-        return;
+async function readChapterAfterSaves(projectId, chapterId, isCurrent = () => true, options) {
+    while (isCurrent() && saveInFlight.has(chapterId)) {
+        try {
+            await saveInFlight.get(chapterId);
+        } catch {
+            // The read establishes the server revision even if a PUT failed.
+        }
     }
+    return isCurrent() ? api.getChapter(projectId, chapterId, options) : null;
+}
 
+export class PreviousChapterReadError extends Error {
+    constructor(chapterId, cause) {
+        super('Could not read the previous chapter. ' + cause.message, { cause });
+        this.name = 'PreviousChapterReadError';
+        this.chapterId = chapterId;
+    }
+}
+
+async function readPreviousChapter(projectId, previousId, isCurrent) {
     try {
-        await running;
-    } catch {
-        // Deliberately ignored — see above.
+        const loaded = await readChapterAfterSaves(projectId, previousId, isCurrent, { cache: 'no-store' });
+        if (!isCurrent()) return null;
+        if (loaded.id !== previousId || typeof loaded.content !== 'string') {
+            throw new Error('The server did not return the requested chapter text.');
+        }
+        return loaded;
+    } catch (error) {
+        if (!isCurrent()) return null;
+        throw new PreviousChapterReadError(previousId, error);
     }
+}
+
+/** Re-read a participating chapter. Null means the action was superseded. */
+export async function revalidatePreviousChapter({
+    generation, chapterId, navigationToken, previousChapterId, previousChapterEtag,
+}) {
+    const isCurrent = () => navigationToken === openToken && !isChapterNavigationPending()
+        && isCurrentTarget(generation, chapterId);
+    if (!isCurrent()) return null;
+    if (!previousChapterId) return { etag: null, changed: false };
+
+    const previous = await readPreviousChapter(current.project.id, previousChapterId, isCurrent);
+    if (!previous || !isCurrent()) return null;
+    return { etag: previous.etag, changed: previous.etag !== previousChapterEtag };
+}
+
+/**
+ * Finish selection from the open editor's text and the caller's loaded lore.
+ * This read path resolves predecessor text and its ETag together. A null result belongs to a
+ * superseded action. A read error belongs to a current, retryable action.
+ */
+export async function loadRetrievalContext(input) {
+    const workspace = current;
+    const token = openToken;
+    const chapterId = input.chapterId;
+    const isCurrent = () => current === workspace && current?.chapter.id === chapterId
+        && token === openToken && !isChapterNavigationPending();
+    if (!isCurrent()) return null;
+
+    const currentInput = { ...input, texts: { [chapterId]: input.texts[chapterId] } };
+    let selection = selectContext(currentInput);
+    const previousId = selection.needsText;
+    if (!previousId) return { selection, previousChapterEtag: null };
+
+    // Preserve the action inputs across asynchronous reads. A caller can
+    // validate live edits separately before using this snapshot in a prompt.
+    const snapshot = structuredClone(currentInput);
+
+    const loaded = await readPreviousChapter(workspace.project.id, previousId, isCurrent);
+    if (!loaded || !isCurrent()) return null;
+
+    snapshot.texts[previousId] = loaded.content;
+    selection = selectContext(snapshot);
+    return {
+        selection,
+        previousChapterEtag: selection.sources.previousChapterId ? loaded.etag : null,
+    };
 }
 
 /**
@@ -767,6 +903,7 @@ export function resetWorkspace() {
     current = null;
     pendingChapterId = null;
     openToken += 1;
+    pendingNavigation = null;
 
     // Anything already in flight belongs to the workspace being torn down.
     // saveInFlight is deliberately left alone — see its declaration.
@@ -774,6 +911,7 @@ export function resetWorkspace() {
     halted = null;
     pendingOffer = null;
     profileHalt = null;
+    bibleHalt = null;
     notesHalt = null;
 }
 
@@ -1006,4 +1144,190 @@ export function saveNotes(text) {
     notesSaveInFlight.set(chapterId, promise);
 
     return promise;
+}
+
+/* --- the Story Bible (Phase 4 checkpoint 3) -------------------------------- */
+
+/**
+ * Read the Bible for an opening workspace.
+ *
+ * ⚠️ Unlike the profile, a failed read does NOT abort the open. A corrupt
+ * bible.json must not lock an author out of their manuscript. The region reports
+ * it, saving is refused, and nothing treats it as an empty Bible: `data` stays
+ * null, so there is no form to save over the file.
+ *
+ * @param {string} projectId
+ * @returns {Promise<{data: object|null, etag: string|null, readError?: string}>}
+ */
+async function readBibleForOpen(projectId) {
+    try {
+        const loaded = await api.getBible(projectId);
+        return { data: loaded.bible, etag: loaded.etag };
+    } catch (error) {
+        return { data: null, etag: null, readError: error?.message ?? 'unknown error' };
+    }
+}
+
+/** @returns {{data: object|null, etag: string|null, readError?: string}|null} */
+export function getBible() {
+    return current?.bible ?? null;
+}
+
+/**
+ * Why the Bible has stopped saving for the open project, or null.
+ * @returns {'conflict'|'rejected'|'corrupt'|'unreadable'|null}
+ */
+export function getBibleHalt() {
+    if (!current) {
+        return null;
+    }
+    if (current.bible?.data === null) {
+        return 'unreadable';
+    }
+    return bibleHalt && bibleHalt.projectId === current.project.id ? bibleHalt.reason : null;
+}
+
+/** An edit is the only thing that can fix a refused save, so it clears that halt. */
+export function clearBibleRejection() {
+    if (bibleHalt?.reason === 'rejected') {
+        bibleHalt = null;
+    }
+}
+
+async function settlePendingBibleSave() {
+    for (const running of [bibleSaveInFlight, bibleCloseDrain]) {
+        try {
+            await running;
+        } catch {
+            // Deliberately ignored — the read that follows establishes the revision.
+        }
+    }
+}
+
+async function performBibleSave(projectId, generation, bible, etag) {
+    let result;
+
+    try {
+        result = await api.putBible(projectId, bible, etag);
+    } catch (error) {
+        if (isCurrentProject(generation, projectId)) {
+            if (error?.kind === api.ApiErrorKind.CONFLICT) {
+                bibleHalt = { projectId, reason: 'conflict' };
+            } else if (error?.code === 'corrupt bible' || error?.code === 'unsupported bible schema') {
+                bibleHalt = { projectId, reason: 'corrupt' };
+            } else if (error?.status === 400 || error?.status === 413) {
+                // Retrying the same bytes cannot help, and the saver would retry
+                // every debounce.
+                bibleHalt = { projectId, reason: 'rejected' };
+            }
+        }
+        throw error;
+    }
+
+    // ⚠️ The answer is returned even if the panel closed while this ran. A close
+    // must still learn the ids and the new revision, or its follow-up save would
+    // re-create new entries as duplicates and answer its own write with a 412.
+    if (isCurrentProject(generation, projectId)) {
+        current.bible = { data: result.bible, etag: result.etag };
+    }
+
+    return { data: result.bible, etag: result.etag };
+}
+
+/**
+ * Save the Bible, as a compare-and-swap. Single-flight: a second call while one
+ * runs gets the RUNNING promise. bible-view.js takes its snapshot only for the
+ * request it really sends.
+ *
+ * @param {object} bible the document to send
+ * @returns {Promise<{data: object, etag: string}|null>} null when halted or stale
+ */
+export function saveBible(bible) {
+    if (!current || getBibleHalt() !== null) {
+        return Promise.resolve(null);
+    }
+
+    if (bibleSaveInFlight) {
+        return bibleSaveInFlight;
+    }
+
+    const promise = performBibleSave(current.project.id, workspaceGeneration, bible, current.bible.etag)
+        .finally(() => {
+            if (bibleSaveInFlight === promise) {
+                bibleSaveInFlight = null;
+            }
+        });
+
+    bibleSaveInFlight = promise;
+
+    return promise;
+}
+
+/**
+ * Re-read the Bible and clear a conflict, a refusal, or a corrupt or unreadable
+ * state. Only a successful read does: a failure throws and leaves the halt in
+ * force. It REPLACES what is in memory; the region has told the author so.
+ *
+ * @returns {Promise<{data: object, etag: string}|null>}
+ */
+export async function reloadBible() {
+    if (!current) {
+        return null;
+    }
+
+    const projectId = current.project.id;
+    const generation = workspaceGeneration;
+
+    await settlePendingBibleSave();
+    const loaded = await api.getBible(projectId);
+
+    if (!isCurrentProject(generation, projectId)) {
+        return null;
+    }
+
+    current.bible = { data: loaded.bible, etag: loaded.etag };
+    bibleHalt = null;
+
+    return current.bible;
+}
+
+/**
+ * Send one save on behalf of a panel that has already closed. `current` may be
+ * gone by the time this runs, so it neither reads nor writes it: the caller holds
+ * the revision.
+ *
+ * @param {string} projectId
+ * @param {object} bible
+ * @param {string} etag
+ * @returns {Promise<{bible: object, etag: string}>}
+ */
+export function putBibleAfterClose(projectId, bible, etag) {
+    return api.putBible(projectId, bible, etag);
+}
+
+/**
+ * Register a close's save sequence, so a reopen waits for it.
+ *
+ * @param {Promise<void>} sequence
+ */
+export function trackBibleCloseDrain(sequence) {
+    const tracked = sequence.finally(() => {
+        if (bibleCloseDrain === tracked) {
+            bibleCloseDrain = null;
+        }
+    });
+
+    bibleCloseDrain = tracked;
+}
+
+/** @param {string} message why the last close could not save everything */
+export function noteBibleCloseFailure(message) {
+    bibleCloseFailure = message;
+}
+
+/** @returns {string|null} the failure to report on this open, once */
+export function takeBibleCloseFailure() {
+    const message = bibleCloseFailure;
+    bibleCloseFailure = null;
+    return message;
 }

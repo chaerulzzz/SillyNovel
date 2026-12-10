@@ -26,9 +26,11 @@ import {
     getProject,
     listProjects,
     parseIfMatch,
+    readBible,
     readChapter,
     readNotes,
     readProfile,
+    writeBible,
     writeChapter,
     writeNotes,
     writeProfile,
@@ -124,7 +126,7 @@ function route(handler) {
  */
 export async function init(router) {
     router.get('/health', (_request, response) => {
-        response.json({ ok: true, plugin: info.id, version: '0.4.0' });
+        response.json({ ok: true, plugin: info.id, version: '0.5.0' });
     });
 
     router.get('/projects', route(async (_request, response, root) => {
@@ -199,6 +201,21 @@ export async function init(router) {
         const expected = parseIfMatch(request.get('If-Match'));
         const body = await readJsonBody(request);
         const result = await writeProfile(root, request.params.projectId, body?.profile, expected);
+        response.set('ETag', `"${result.etag}"`).json(result);
+    }));
+
+    // The Story Bible (Phase 4). One document per project, the profile's
+    // compare-and-swap discipline, server-generated entry ids, entries returned
+    // in request order. Write contract: docs/ARCHITECTURE.md §9.
+    router.get('/projects/:projectId/bible', route(async (request, response, root) => {
+        const result = await readBible(root, request.params.projectId);
+        response.set('ETag', `"${result.etag}"`).json(result);
+    }));
+
+    router.put('/projects/:projectId/bible', route(async (request, response, root) => {
+        const expected = parseIfMatch(request.get('If-Match'));
+        const body = await readJsonBody(request);
+        const result = await writeBible(root, request.params.projectId, body?.bible, expected);
         response.set('ETag', `"${result.etag}"`).json(result);
     }));
 

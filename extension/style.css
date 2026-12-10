@@ -241,10 +241,11 @@ body.sillynovel-panel-open.sillynovel-panel-maximized #character_popup {
 .sillynovel-workspace-ready {
     display: grid;
     grid-template-columns: minmax(140px, 200px) minmax(0, 1fr) minmax(160px, 240px);
-    grid-template-rows: minmax(0, 1fr) auto auto;
+    grid-template-rows: minmax(0, 1fr) auto auto auto;
     grid-template-areas:
         "nav editor suggestions"
         "profile profile profile"
+        "bible bible bible"
         "inspector inspector inspector";
     gap: 12px;
     height: 100%;
@@ -262,8 +263,9 @@ body.sillynovel-panel-open.sillynovel-panel-maximized #character_popup {
             "editor"
             "suggestions"
             "profile"
+            "bible"
             "inspector";
-        grid-template-rows: auto minmax(160px, 1fr) auto auto auto;
+        grid-template-rows: auto minmax(160px, 1fr) auto auto auto auto;
         overflow-y: auto;
     }
 
@@ -310,6 +312,8 @@ body.sillynovel-panel-open.sillynovel-panel-maximized #character_popup {
 .sillynovel-new-chapter,
 .sillynovel-inspector-toggle,
 .sillynovel-profile-toggle,
+.sillynovel-bible-toggle,
+.sillynovel-bible-entry,
 .sillynovel-notes-toggle,
 .sillynovel-inline-retry {
     background: none;
@@ -521,6 +525,176 @@ body.sillynovel-panel-open.sillynovel-panel-maximized #character_popup {
     color: var(--SmartThemeQuoteColor, inherit);
 }
 
+/* --- story bible (Phase 4) --- */
+
+.sillynovel-bible {
+    grid-area: bible;
+    border-top: 1px solid var(--SmartThemeBorderColor);
+    padding-top: 8px;
+    max-height: 55vh;
+    overflow-y: auto;
+}
+
+@media (max-width: 1000px) {
+    .sillynovel-bible {
+        max-height: none;
+        overflow-y: visible;
+    }
+}
+
+.sillynovel-bible-toggle {
+    border-color: var(--SmartThemeBorderColor);
+    width: auto;
+}
+
+.sillynovel-bible-toggle:hover,
+.sillynovel-bible-toggle:focus-visible,
+.sillynovel-bible-entry:hover,
+.sillynovel-bible-entry:focus-visible {
+    background-color: var(--white20a);
+}
+
+.sillynovel-bible-body {
+    padding-top: 8px;
+}
+
+.sillynovel-bible-note-text,
+.sillynovel-bible-hint,
+.sillynovel-bible-unsaved {
+    margin: 0 0 8px;
+    opacity: 0.7;
+    font-size: calc(var(--mainFontSize) * 0.9);
+}
+
+.sillynovel-bible-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.sillynovel-bible-status,
+.sillynovel-bible-pending {
+    font-size: calc(var(--mainFontSize) * 0.9);
+    opacity: 0.75;
+}
+
+.sillynovel-bible-copy-text {
+    width: 100%;
+    margin-bottom: 8px;
+    padding: 6px 8px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 6px;
+    background-color: var(--black30a);
+    color: inherit;
+    font-family: inherit;
+    font-size: inherit;
+    opacity: 1;
+}
+
+.sillynovel-bible-status[data-state="dirty"],
+.sillynovel-bible-status[data-state="error"],
+.sillynovel-bible-status[data-state="conflict"] {
+    opacity: 1;
+    color: var(--SmartThemeQuoteColor, inherit);
+}
+
+.sillynovel-bible-columns {
+    display: grid;
+    grid-template-columns: minmax(140px, 200px) minmax(0, 1fr);
+    gap: 12px;
+}
+
+/* An author `display` beats the UA's [hidden] rule, so state it. */
+.sillynovel-bible-columns[hidden],
+.sillynovel-bible-form[hidden] {
+    display: none;
+}
+
+@media (max-width: 1000px) {
+    .sillynovel-bible-columns {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+.sillynovel-bible-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.sillynovel-bible-entry[aria-current="true"] {
+    border-color: var(--SmartThemeBorderColor);
+    font-weight: 600;
+}
+
+.sillynovel-bible-form {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 8px;
+    align-content: start;
+}
+
+.sillynovel-bible-label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: calc(var(--mainFontSize) * 0.9);
+    opacity: 0.85;
+}
+
+.sillynovel-bible-label-wide,
+.sillynovel-bible-unsaved,
+.sillynovel-bible-hint {
+    grid-column: 1 / -1;
+}
+
+.sillynovel-bible-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: calc(var(--mainFontSize) * 0.9);
+}
+
+.sillynovel-bible-name,
+.sillynovel-bible-type,
+.sillynovel-bible-aliases,
+.sillynovel-bible-description,
+.sillynovel-bible-reveal,
+.sillynovel-bible-note,
+.sillynovel-bible-relationship-target,
+.sillynovel-bible-relationship-label {
+    padding: 6px 8px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 6px;
+    background-color: var(--black30a);
+    color: inherit;
+    font-family: inherit;
+    font-size: inherit;
+    opacity: 1;
+}
+
+.sillynovel-bible-relationship {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 6px;
+}
+
+.sillynovel-bible-relationship-label {
+    flex: 1 1 140px;
+}
+
+.sillynovel-bible-warnings {
+    margin: 0;
+    color: var(--SmartThemeQuoteColor, inherit);
+    font-size: calc(var(--mainFontSize) * 0.9);
+}
+
 /* --- context inspector --- */
 
 /* The grid gives this region an `auto` row against the editor's
@@ -653,6 +827,30 @@ body.sillynovel-panel-open.sillynovel-panel-maximized #character_popup {
 .sillynovel-inspector-figure-value {
     font-family: var(--monoFontFamily);
     white-space: nowrap;
+}
+
+.sillynovel-inspector-detail {
+    margin: 8px 0;
+}
+
+.sillynovel-inspector-detail > summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.sillynovel-inspector-detail-rows {
+    list-style: none;
+    margin: 4px 0 8px;
+    padding: 0;
+    font-size: calc(var(--mainFontSize) * 0.9);
+}
+
+.sillynovel-inspector-detail-rows li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    gap: 12px;
+    padding: 2px 0;
+    overflow-wrap: anywhere;
 }
 
 .sillynovel-inspector-wire {
@@ -855,7 +1053,13 @@ body.sillynovel-panel-open.sillynovel-panel-maximized #character_popup {
 .sillynovel-inspector-copy,
 .sillynovel-profile-save,
 .sillynovel-profile-discard,
-.sillynovel-profile-reload {
+.sillynovel-profile-reload,
+.sillynovel-bible-add,
+.sillynovel-bible-reload,
+.sillynovel-bible-copy,
+.sillynovel-bible-delete,
+.sillynovel-bible-relationship-add,
+.sillynovel-bible-relationship-remove {
     width: auto;
     background: none;
     border: 1px solid var(--SmartThemeBorderColor);
@@ -908,7 +1112,8 @@ body.sillynovel-panel-open.sillynovel-panel-maximized #character_popup {
     overflow-wrap: anywhere;
 }
 
-.sillynovel-action-note[data-state="error"] {
+.sillynovel-action-note[data-state="error"],
+.sillynovel-action-note[data-state="warning"] {
     opacity: 1;
     color: var(--SmartThemeQuoteColor, inherit);
 }
